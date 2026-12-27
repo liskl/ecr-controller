@@ -50,7 +50,7 @@ var (
 // +kubebuilder:rbac:groups=ecr.services.k8s.aws,resources=repositories,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=ecr.services.k8s.aws,resources=repositories/status,verbs=get;update;patch
 
-var lateInitializeFieldNames = []string{"RegistryID"}
+var lateInitializeFieldNames = []string{"EncryptionConfiguration", "EncryptionType", "KMSKey", "RegistryID"}
 
 // resourceManager is responsible for providing a consistent way to perform
 // CRUD operations in a backend AWS service API for Book custom resources.
@@ -75,6 +75,8 @@ type resourceManager struct {
 	awsAccountID ackv1alpha1.AWSAccountID
 	// The AWS Region that this resource manager targets
 	awsRegion ackv1alpha1.AWSRegion
+	// The AWS Partition that this resource manager targets
+	awsPartition ackv1alpha1.AWSPartition
 	// sdk is a pointer to the AWS service API client exposed by the
 	// aws-sdk-go-v2/services/{alias} package.
 	sdkapi *svcsdk.Client
@@ -193,7 +195,8 @@ func (rm *resourceManager) Delete(
 // name for the resource
 func (rm *resourceManager) ARNFromName(name string) string {
 	return fmt.Sprintf(
-		"arn:aws:ecr:%s:%s:%s",
+		"arn:%s:ecr:%s:%s:%s",
+		rm.awsPartition,
 		rm.awsRegion,
 		rm.awsAccountID,
 		name,
@@ -263,6 +266,19 @@ func (rm *resourceManager) lateInitializeFromReadOneOutput(
 ) acktypes.AWSResource {
 	observedKo := rm.concreteResource(observed).ko.DeepCopy()
 	latestKo := rm.concreteResource(latest).ko.DeepCopy()
+	if observedKo.Spec.EncryptionConfiguration != nil && latestKo.Spec.EncryptionConfiguration == nil {
+		latestKo.Spec.EncryptionConfiguration = observedKo.Spec.EncryptionConfiguration
+	}
+	if observedKo.Spec.EncryptionConfiguration != nil && latestKo.Spec.EncryptionConfiguration != nil {
+		if observedKo.Spec.EncryptionConfiguration.EncryptionType != nil && latestKo.Spec.EncryptionConfiguration.EncryptionType == nil {
+			latestKo.Spec.EncryptionConfiguration.EncryptionType = observedKo.Spec.EncryptionConfiguration.EncryptionType
+		}
+	}
+	if observedKo.Spec.EncryptionConfiguration != nil && latestKo.Spec.EncryptionConfiguration != nil {
+		if observedKo.Spec.EncryptionConfiguration.KMSKey != nil && latestKo.Spec.EncryptionConfiguration.KMSKey == nil {
+			latestKo.Spec.EncryptionConfiguration.KMSKey = observedKo.Spec.EncryptionConfiguration.KMSKey
+		}
+	}
 	if observedKo.Spec.RegistryID != nil && latestKo.Spec.RegistryID == nil {
 		latestKo.Spec.RegistryID = observedKo.Spec.RegistryID
 	}
@@ -306,13 +322,26 @@ func (rm *resourceManager) EnsureTags(
 	return nil
 }
 
-// FilterAWSTags ignores tags that have keys that start with "aws:"
-// is needed to ensure the controller does not attempt to remove
-// tags set by AWS. This function needs to be called after each Read
-// operation.
-// Eg. resources created with cloudformation have tags that cannot be
-// removed by an ACK controller
-func (rm *resourceManager) FilterSystemTags(res acktypes.AWSResource) {
+// FilterSystemTags removes system-managed tags from the resource's tag collection
+// to prevent the controller from attempting to manage them. This includes:
+//   - Tags with keys starting with "aws:" (AWS-managed system tags)
+//   - Tags specified via the --resource-tags startup flag (controller-level tags)
+//   - Tags injected by AWS services (e.g., CloudFormation, EKS, etc.)
+//
+// This filtering is essential because:
+//  1. AWS services automatically add system tags that cannot be modified by users
+//  2. Attempting to remove these tags would result in API errors
+//  3. The controller should only manage user-defined tags, not system tags
+//
+// Must be called after each Read operation to ensure the resource state
+// reflects only manageable tags. This prevents unnecessary update attempts
+// and maintains consistency between desired and actual resource state.
+//
+// Example system tags that are filtered:
+//   - aws:cloudformation:stack-name (CloudFormation)
+//   - aws:eks:cluster-name (EKS)
+//   - services.k8s.aws/* (Kubernetes-managed)
+func (rm *resourceManager) FilterSystemTags(res acktypes.AWSResource, systemTags []string) {
 	r := rm.concreteResource(res)
 	if r == nil || r.ko == nil {
 		return
@@ -320,7 +349,7 @@ func (rm *resourceManager) FilterSystemTags(res acktypes.AWSResource) {
 	var existingTags []*svcapitypes.Tag
 	existingTags = r.ko.Spec.Tags
 	resourceTags, tagKeyOrder := convertToOrderedACKTags(existingTags)
-	ignoreSystemTags(resourceTags)
+	ignoreSystemTags(resourceTags, systemTags)
 	r.ko.Spec.Tags = fromACKTags(resourceTags, tagKeyOrder)
 }
 
@@ -369,6 +398,7 @@ func newResourceManager(
 		rr:           rr,
 		awsAccountID: id,
 		awsRegion:    region,
+		awsPartition: ackv1alpha1.AWSPartition(cfg.Partition),
 		sdkapi:       svcsdk.NewFromConfig(clientcfg),
 	}, nil
 }

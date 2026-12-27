@@ -10,7 +10,9 @@ rules:
   - ecr.services.k8s.aws
   resources:
   - pullthroughcacherules
+  - replicationconfigurations
   - repositories
+  - repositorycreationtemplates
   verbs:
   - create
   - delete
@@ -23,7 +25,9 @@ rules:
   - ecr.services.k8s.aws
   resources:
   - pullthroughcacherules
+  - replicationconfigurations
   - repositories
+  - repositorycreationtemplates
   verbs:
   - get
   - patch

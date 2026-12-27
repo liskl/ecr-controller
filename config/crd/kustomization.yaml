@@ -3,4 +3,6 @@ kind: Kustomization
 resources:
   - common
   - bases/ecr.services.k8s.aws_pullthroughcacherules.yaml
+  - bases/ecr.services.k8s.aws_replicationconfigurations.yaml
   - bases/ecr.services.k8s.aws_repositories.yaml
+  - bases/ecr.services.k8s.aws_repositorycreationtemplates.yaml

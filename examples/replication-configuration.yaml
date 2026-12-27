@@ -4,5 +4,11 @@ metadata:
   name: registry-replication-config
   namespace: default
 spec:
-  registryID: "123456789012"  # Optional - defaults to current AWS account
-  replicationConfiguration: {}  # Will be populated via hooks in real implementation
+  replicationConfiguration:
+    rules:
+    - destinations:
+      - region: us-west-2
+        registryID: "123456789012"
+      repositoryFilters:
+      - filter: my-app
+        filterType: PREFIX_MATCH

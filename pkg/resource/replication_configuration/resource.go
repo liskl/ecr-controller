@@ -37,7 +37,6 @@ var (
 type resource struct {
 	// The Kubernetes-native CR representing the resource
 	ko *svcapitypes.ReplicationConfiguration
-	rr acktypes.AWSResourceReconciler
 }
 
 // Identifiers returns an AWSResourceIdentifiers object containing various
@@ -50,16 +49,17 @@ func (r *resource) Identifiers() acktypes.AWSResourceIdentifiers {
 // IsBeingDeleted returns true if the Kubernetes resource has a non-zero
 // deletion timestamp
 func (r *resource) IsBeingDeleted() bool {
-	return r.ko.DeletionTimestamp != nil
+	return !r.ko.DeletionTimestamp.IsZero()
 }
 
-// RuntimeObject returns the Kubernetes runtime.Object for the AWSResource
+// RuntimeObject returns the Kubernetes apimachinery/runtime representation of
+// the AWSResource
 func (r *resource) RuntimeObject() rtclient.Object {
 	return r.ko
 }
 
-// MetaObject returns the Kubernetes apimachinery/pkg/apis/meta/v1.Object for
-// the AWSResource
+// MetaObject returns the Kubernetes apimachinery/apis/meta/v1.Object
+// representation of the AWSResource
 func (r *resource) MetaObject() metav1.Object {
 	return r.ko.GetObjectMeta()
 }
@@ -69,20 +69,19 @@ func (r *resource) Conditions() []*ackv1alpha1.Condition {
 	return r.ko.Status.Conditions
 }
 
-// ReplaceConditions replaces the ACK Conditions collection for the AWSResource
+// ReplaceConditions sets the Conditions status field for the resource
 func (r *resource) ReplaceConditions(conditions []*ackv1alpha1.Condition) {
 	r.ko.Status.Conditions = conditions
 }
 
-// SetObjectMeta sets the ObjectMeta field for the AWSResource
+// SetObjectMeta sets the ObjectMeta field for the resource
 func (r *resource) SetObjectMeta(meta metav1.ObjectMeta) {
 	r.ko.ObjectMeta = meta
 }
 
-// DeepCopy returns a copy of the resource
-func (r *resource) DeepCopy() acktypes.AWSResource {
-	koCopy := r.ko.DeepCopy()
-	return &resource{ko: koCopy, rr: r.rr}
+// SetStatus will set the Status field for the resource
+func (r *resource) SetStatus(desired acktypes.AWSResource) {
+	r.ko.Status = desired.(*resource).ko.Status
 }
 
 // SetIdentifiers sets the Spec or Status field that is referenced as the unique
@@ -91,8 +90,8 @@ func (r *resource) SetIdentifiers(identifier *ackv1alpha1.AWSIdentifiers) error 
 	if identifier.NameOrID == "" {
 		return ackerrors.MissingNameIdentifier
 	}
-	// Use NameOrID as RegistryID for ReplicationConfiguration
 	r.ko.Spec.RegistryID = &identifier.NameOrID
+
 	return nil
 }
 
@@ -100,24 +99,15 @@ func (r *resource) SetIdentifiers(identifier *ackv1alpha1.AWSIdentifiers) error 
 func (r *resource) PopulateResourceFromAnnotation(fields map[string]string) error {
 	primaryKey, ok := fields["registryID"]
 	if !ok {
-		return fmt.Errorf("required field missing: registryID")
+		return ackerrors.NewTerminalError(fmt.Errorf("required field missing: registryID"))
 	}
 	r.ko.Spec.RegistryID = &primaryKey
+
 	return nil
 }
 
-// SetStatus will set the Status field for the resource
-func (r *resource) SetStatus(desired acktypes.AWSResource) {
-	r.ko.Status = desired.(*resource).ko.Status
-}
-
-// newResource returns a new resource with the supplied CR object
-func newResource(
-	rr acktypes.AWSResourceReconciler,
-	c *svcapitypes.ReplicationConfiguration,
-) acktypes.AWSResource {
-	return &resource{
-		ko: c,
-		rr: rr,
-	}
+// DeepCopy will return a copy of the resource
+func (r *resource) DeepCopy() acktypes.AWSResource {
+	koCopy := r.ko.DeepCopy()
+	return &resource{koCopy}
 }

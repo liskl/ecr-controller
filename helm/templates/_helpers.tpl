@@ -75,6 +75,7 @@ rules:
   - pullthroughcacherules
   - replicationconfigurations
   - repositories
+  - repositorycreationtemplates
   verbs:
   - create
   - delete
@@ -89,6 +90,7 @@ rules:
   - pullthroughcacherules/status
   - replicationconfigurations/status
   - repositories/status
+  - repositorycreationtemplates/status
   verbs:
   - get
   - patch
@@ -98,6 +100,14 @@ rules:
   resources:
   - roles
   - roles/status
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - kms.services.k8s.aws
+  resources:
+  - keys
+  - keys/status
   verbs:
   - get
   - list
@@ -112,8 +122,8 @@ rules:
 - apiGroups:
   - services.k8s.aws
   resources:
-  - adoptedresources
   - fieldexports
+  - iamroleselectors
   verbs:
   - create
   - delete
@@ -125,8 +135,8 @@ rules:
 - apiGroups:
   - services.k8s.aws
   resources:
-  - adoptedresources/status
   - fieldexports/status
+  - iamroleselectors/status
   verbs:
   - get
   - patch

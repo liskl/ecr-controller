@@ -2,6 +2,8 @@ apiVersion: ecr.services.k8s.aws/v1alpha1
 kind: Repository
 metadata:
   name: $REPOSITORY_NAME
+  annotations:
+    services.k8s.aws/deletion-policy: $DELETION_POLICY
 spec:
   name: $REPOSITORY_NAME
   imageScanningConfiguration:

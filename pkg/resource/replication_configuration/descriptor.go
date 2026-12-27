@@ -16,39 +16,54 @@
 package replication_configuration
 
 import (
-	svcapitypes "github.com/aws-controllers-k8s/ecr-controller/apis/v1alpha1"
+	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
 	acktypes "github.com/aws-controllers-k8s/runtime/pkg/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	rtclient "sigs.k8s.io/controller-runtime/pkg/client"
+	k8sctrlutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	svcapitypes "github.com/aws-controllers-k8s/ecr-controller/apis/v1alpha1"
+)
+
+const (
+	FinalizerString = "finalizers.ecr.services.k8s.aws/ReplicationConfiguration"
 )
 
 var (
-	// GroupVersionKind is the GroupVersionKind for ReplicationConfiguration
-	GroupVersionKind = svcapitypes.GroupVersion.WithKind("ReplicationConfiguration")
-
-	// GroupKind is the GroupKind for ReplicationConfiguration
-	GroupKind = GroupVersionKind.GroupKind()
+	GroupVersionResource = svcapitypes.GroupVersion.WithResource("replicationconfigurations")
+	GroupKind            = metav1.GroupKind{
+		Group: "ecr.services.k8s.aws",
+		Kind:  "ReplicationConfiguration",
+	}
 )
 
-var _ acktypes.AWSResourceDescriptor = &resourceDescriptor{}
-
-type resourceDescriptor struct{}
-
-// GroupVersionKind returns the AWS resource's GroupVersionKind
-func (d *resourceDescriptor) GroupVersionKind() schema.GroupVersionKind {
-	return GroupVersionKind
+// resourceDescriptor implements the
+// `aws-service-operator-k8s/pkg/types.AWSResourceDescriptor` interface
+type resourceDescriptor struct {
 }
 
-// EmptyRuntimeObject returns an empty object of this resource type
+// GroupVersionKind returns a Kubernetes schema.GroupVersionKind struct that
+// describes the API Group, Version and Kind of CRs described by the descriptor
+func (d *resourceDescriptor) GroupVersionKind() schema.GroupVersionKind {
+	return svcapitypes.GroupVersion.WithKind(GroupKind.Kind)
+}
+
+// EmptyRuntimeObject returns an empty object prototype that may be used in
+// apimachinery and k8s client operations
 func (d *resourceDescriptor) EmptyRuntimeObject() rtclient.Object {
 	return &svcapitypes.ReplicationConfiguration{}
 }
 
-// ResourceFromRuntimeObject returns an AWSResource from the supplied
-// RuntimeObject
-func (d *resourceDescriptor) ResourceFromRuntimeObject(obj rtclient.Object) acktypes.AWSResource {
-	return newResource(nil, obj.(*svcapitypes.ReplicationConfiguration))
+// ResourceFromRuntimeObject returns an AWSResource that has been initialized
+// with the supplied runtime.Object
+func (d *resourceDescriptor) ResourceFromRuntimeObject(
+	obj rtclient.Object,
+) acktypes.AWSResource {
+	return &resource{
+		ko: obj.(*svcapitypes.ReplicationConfiguration),
+	}
 }
 
 // Delta returns an `ackcompare.Delta` object containing the difference between
@@ -59,23 +74,82 @@ func (d *resourceDescriptor) Delta(a, b acktypes.AWSResource) *ackcompare.Delta 
 
 // IsManaged returns true if the supplied AWSResource is under the management
 // of an ACK service controller. What this means in practice is that the
-// underlying custom resource (CR) in the AWSResource has had a resource
-// finalizer associated with it.
-func (d *resourceDescriptor) IsManaged(r acktypes.AWSResource) bool {
-	return r.RuntimeObject().GetFinalizers() != nil
+// underlying custom resource (CR) in the AWSResource has had a
+// resource-specific finalizer associated with it.
+func (d *resourceDescriptor) IsManaged(
+	res acktypes.AWSResource,
+) bool {
+	obj := res.RuntimeObject()
+	if obj == nil {
+		// Should not happen. If it does, there is a bug in the code
+		panic("nil RuntimeMetaObject in AWSResource")
+	}
+	// Remove use of custom code once
+	// https://github.com/kubernetes-sigs/controller-runtime/issues/994 is
+	// fixed. This should be able to be:
+	//
+	// return k8sctrlutil.ContainsFinalizer(obj, FinalizerString)
+	return containsFinalizer(obj, FinalizerString)
 }
 
-// MarkAdopted marks the AWSResource as adopted
-func (d *resourceDescriptor) MarkAdopted(r acktypes.AWSResource) {
-	// Mark the resource as adopted (implementation simplified)
+// Remove once https://github.com/kubernetes-sigs/controller-runtime/issues/994
+// is fixed.
+func containsFinalizer(obj rtclient.Object, finalizer string) bool {
+	f := obj.GetFinalizers()
+	for _, e := range f {
+		if e == finalizer {
+			return true
+		}
+	}
+	return false
 }
 
-// MarkManaged marks the AWSResource as managed
-func (d *resourceDescriptor) MarkManaged(r acktypes.AWSResource) {
-	// Mark the resource as managed (implementation simplified)
+// MarkManaged places the supplied resource under the management of ACK.  What
+// this typically means is that the resource manager will decorate the
+// underlying custom resource (CR) with a finalizer that indicates ACK is
+// managing the resource and the underlying CR may not be deleted until ACK is
+// finished cleaning up any backend AWS service resources associated with the
+// CR.
+func (d *resourceDescriptor) MarkManaged(
+	res acktypes.AWSResource,
+) {
+	obj := res.RuntimeObject()
+	if obj == nil {
+		// Should not happen. If it does, there is a bug in the code
+		panic("nil RuntimeMetaObject in AWSResource")
+	}
+	k8sctrlutil.AddFinalizer(obj, FinalizerString)
 }
 
-// MarkUnmanaged marks the AWSResource as unmanaged
-func (d *resourceDescriptor) MarkUnmanaged(r acktypes.AWSResource) {
-	// Mark the resource as unmanaged (implementation simplified)
+// MarkUnmanaged removes the supplied resource from management by ACK.  What
+// this typically means is that the resource manager will remove a finalizer
+// underlying custom resource (CR) that indicates ACK is managing the resource.
+// This will allow the Kubernetes API server to delete the underlying CR.
+func (d *resourceDescriptor) MarkUnmanaged(
+	res acktypes.AWSResource,
+) {
+	obj := res.RuntimeObject()
+	if obj == nil {
+		// Should not happen. If it does, there is a bug in the code
+		panic("nil RuntimeMetaObject in AWSResource")
+	}
+	k8sctrlutil.RemoveFinalizer(obj, FinalizerString)
+}
+
+// MarkAdopted places descriptors on the custom resource that indicate the
+// resource was not created from within ACK.
+func (d *resourceDescriptor) MarkAdopted(
+	res acktypes.AWSResource,
+) {
+	obj := res.RuntimeObject()
+	if obj == nil {
+		// Should not happen. If it does, there is a bug in the code
+		panic("nil RuntimeObject in AWSResource")
+	}
+	curr := obj.GetAnnotations()
+	if curr == nil {
+		curr = make(map[string]string)
+	}
+	curr[ackv1alpha1.AnnotationAdopted] = "true"
+	obj.SetAnnotations(curr)
 }

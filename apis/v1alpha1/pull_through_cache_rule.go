@@ -28,7 +28,7 @@ type PullThroughCacheRuleSpec struct {
 	// The Amazon Resource Name (ARN) of the Amazon Web Services Secrets Manager
 	// secret that identifies the credentials to authenticate to the upstream registry.
 	//
-	// Regex Pattern: `^arn:aws:secretsmanager:[a-zA-Z0-9-:]+:secret:ecr\-pullthroughcache\/[a-zA-Z0-9\/_+=.@-]+$`
+	// Regex Pattern: `^arn:aws(-\w+)*:secretsmanager:[a-zA-Z0-9-:]+:secret:ecr\-pullthroughcache\/[a-zA-Z0-9\/_+=.@-]+$`
 	CredentialARN *string                                  `json:"credentialARN,omitempty"`
 	CredentialRef *ackv1alpha1.AWSResourceReferenceWrapper `json:"credentialRef,omitempty"`
 	// Amazon Resource Name (ARN) of the IAM role to be assumed by Amazon ECR to
@@ -59,22 +59,21 @@ type PullThroughCacheRuleSpec struct {
 	// the pull through cache rule. The following is the syntax to use for each
 	// supported upstream registry.
 	//
-	//   - Amazon ECR (ecr) – .dkr.ecr..amazonaws.com
+	//    * Amazon ECR (ecr) – .dkr.ecr..amazonaws.com
 	//
-	//   - Amazon ECR Public (ecr-public) – public.ecr.aws
+	//    * Amazon ECR Public (ecr-public) – public.ecr.aws
 	//
-	//   - Docker Hub (docker-hub) – registry-1.docker.io
+	//    * Docker Hub (docker-hub) – registry-1.docker.io
 	//
-	//   - GitHub Container Registry (github-container-registry) – ghcr.io
+	//    * GitHub Container Registry (github-container-registry) – ghcr.io
 	//
-	//   - GitLab Container Registry (gitlab-container-registry) – registry.gitlab.com
+	//    * GitLab Container Registry (gitlab-container-registry) – registry.gitlab.com
 	//
-	//   - Kubernetes (k8s) – registry.k8s.io
+	//    * Kubernetes (k8s) – registry.k8s.io
 	//
-	//   - Microsoft Azure Container Registry (azure-container-registry) – .azurecr.io
+	//    * Microsoft Azure Container Registry (azure-container-registry) – .azurecr.io
 	//
-	//   - Quay (quay) – quay.io
-	//
+	//    * Quay (quay) – quay.io
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable once set"
 	// +kubebuilder:validation:Required
 	UpstreamRegistryURL *string `json:"upstreamRegistryURL"`

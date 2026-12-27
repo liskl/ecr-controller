@@ -1,5 +1,3 @@
-	if resp.ReplicationConfiguration != nil {
-		ko.Spec.ReplicationConfiguration = rm.crdReplicationConfigurationFromSDK(resp.ReplicationConfiguration)
-	} else {
-		ko.Spec.ReplicationConfiguration = nil
+	if replicationConfigurationAbsent(r, resp.ReplicationConfiguration) {
+		return nil, ackerr.NotFound
 	}

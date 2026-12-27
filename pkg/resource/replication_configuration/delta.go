@@ -17,15 +17,16 @@ package replication_configuration
 
 import (
 	"bytes"
-	"reflect"
 
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
+	acktags "github.com/aws-controllers-k8s/runtime/pkg/tags"
+	"k8s.io/apimachinery/pkg/api/equality"
 )
 
 // Hack to avoid import errors during build...
 var (
 	_ = &bytes.Buffer{}
-	_ = &reflect.Method{}
+	_ = &acktags.Tags{}
 )
 
 // newResourceDelta returns a new `ackcompare.Delta` used to compare two
@@ -41,14 +42,6 @@ func newResourceDelta(
 		return delta
 	}
 
-	if ackcompare.HasNilDifference(a.ko.Spec.ReplicationConfiguration, b.ko.Spec.ReplicationConfiguration) {
-		delta.Add("Spec.ReplicationConfiguration", a.ko.Spec.ReplicationConfiguration, b.ko.Spec.ReplicationConfiguration)
-	} else if a.ko.Spec.ReplicationConfiguration != nil && b.ko.Spec.ReplicationConfiguration != nil {
-		if !reflect.DeepEqual(a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules) {
-			delta.Add("Spec.ReplicationConfiguration.Rules", a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules)
-		}
-	}
-
 	if ackcompare.HasNilDifference(a.ko.Spec.RegistryID, b.ko.Spec.RegistryID) {
 		delta.Add("Spec.RegistryID", a.ko.Spec.RegistryID, b.ko.Spec.RegistryID)
 	} else if a.ko.Spec.RegistryID != nil && b.ko.Spec.RegistryID != nil {
@@ -56,17 +49,17 @@ func newResourceDelta(
 			delta.Add("Spec.RegistryID", a.ko.Spec.RegistryID, b.ko.Spec.RegistryID)
 		}
 	}
+	if ackcompare.HasNilDifference(a.ko.Spec.ReplicationConfiguration, b.ko.Spec.ReplicationConfiguration) {
+		delta.Add("Spec.ReplicationConfiguration", a.ko.Spec.ReplicationConfiguration, b.ko.Spec.ReplicationConfiguration)
+	} else if a.ko.Spec.ReplicationConfiguration != nil && b.ko.Spec.ReplicationConfiguration != nil {
+		if len(a.ko.Spec.ReplicationConfiguration.Rules) != len(b.ko.Spec.ReplicationConfiguration.Rules) {
+			delta.Add("Spec.ReplicationConfiguration.Rules", a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules)
+		} else if len(a.ko.Spec.ReplicationConfiguration.Rules) > 0 {
+			if !equality.Semantic.Equalities.DeepEqual(a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules) {
+				delta.Add("Spec.ReplicationConfiguration.Rules", a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules)
+			}
+		}
+	}
 
 	return delta
-}
-
-// customPreCompare ensures that both supplied Resources are treated as "equal"
-// if they represent the same object but one or the other contains
-// subset of fields.
-func customPreCompare(
-	delta *ackcompare.Delta,
-	a *resource,
-	b *resource,
-) {
-	// No custom pre-compare logic needed for ReplicationConfiguration
 }

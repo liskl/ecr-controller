@@ -239,18 +239,6 @@ func (rm *resourceManager) sdkCreate(
 	} else {
 		ko.Status.CreatedAt = nil
 	}
-	if resp.Repository.EncryptionConfiguration != nil {
-		f1 := &svcapitypes.EncryptionConfiguration{}
-		if resp.Repository.EncryptionConfiguration.EncryptionType != "" {
-			f1.EncryptionType = aws.String(string(resp.Repository.EncryptionConfiguration.EncryptionType))
-		}
-		if resp.Repository.EncryptionConfiguration.KmsKey != nil {
-			f1.KMSKey = resp.Repository.EncryptionConfiguration.KmsKey
-		}
-		ko.Spec.EncryptionConfiguration = f1
-	} else {
-		ko.Spec.EncryptionConfiguration = nil
-	}
 	if resp.Repository.ImageScanningConfiguration != nil {
 		f2 := &svcapitypes.ImageScanningConfiguration{}
 		f2.ScanOnPush = &resp.Repository.ImageScanningConfiguration.ScanOnPush
@@ -303,17 +291,26 @@ func (rm *resourceManager) sdkCreate(
 	}
 
 	rm.setStatusDefaults(ko)
-	// Set the repository policy
-	if ko.Spec.Policy != nil && *ko.Spec.Policy != "" {
-		if _, err := rm.updateRepositoryPolicy(ctx, desired); err != nil {
-			return nil, err
+	// The resource now exists in AWS and ko carries its identifiers. Mark any
+	// error from here on as a post-create failure so the reconciler retains the
+	// ACK finalizer, and return ko so those identifiers reach the CR status and
+	// the next reconciliation finds the resource instead of creating a second
+	// one. See https://github.com/aws-controllers-k8s/community/issues/2849.
+	defer func() {
+		if err != nil {
+			err = ackerr.WrapPostCreateError(err)
+			if created == nil {
+				created = &resource{ko}
+			}
 		}
-	}
-	// Set the lifecycle policy
-	if ko.Spec.LifecyclePolicy != nil && *ko.Spec.LifecyclePolicy != "" {
-		if _, err := rm.updateLifecyclePolicy(ctx, desired); err != nil {
-			return nil, err
-		}
+	}()
+	// Repository policy and lifecycle policy need to be set after creation.
+	// Return a requeue error to trigger another reconcile loop where these
+	// will be handled by the update path, avoiding the issue where a failure
+	// in these API calls would leave the repository unmanaged.
+	if (ko.Spec.Policy != nil && *ko.Spec.Policy != "") ||
+		(ko.Spec.LifecyclePolicy != nil && *ko.Spec.LifecyclePolicy != "") {
+		ackcondition.SetSynced(&resource{ko}, corev1.ConditionFalse, aws.String("repository created, requeue for updates"), nil)
 	}
 	return &resource{ko}, nil
 }
@@ -443,6 +440,9 @@ func (rm *resourceManager) setStatusDefaults(
 	}
 	if ko.Status.ACKResourceMetadata.Region == nil {
 		ko.Status.ACKResourceMetadata.Region = &rm.awsRegion
+	}
+	if ko.Status.ACKResourceMetadata.Partition == nil {
+		ko.Status.ACKResourceMetadata.Partition = &rm.awsPartition
 	}
 	if ko.Status.ACKResourceMetadata.OwnerAccountID == nil {
 		ko.Status.ACKResourceMetadata.OwnerAccountID = &rm.awsAccountID

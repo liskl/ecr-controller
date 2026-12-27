@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.18.0
+    controller-gen.kubebuilder.io/version: v0.19.0
   name: replicationconfigurations.ecr.services.k8s.aws
 spec:
   group: ecr.services.k8s.aws
@@ -48,65 +48,51 @@ spec:
             description: |-
               ReplicationConfigurationSpec defines the desired state of ReplicationConfiguration.
 
-              An object representing the replication configuration for an ECR registry.
+              The replication configuration for a registry.
             properties:
               registryID:
                 description: |-
-                  The Amazon Web Services account ID associated with the registry to configure
-                  replication for. If you do not specify a registry, the default registry is
-                  assumed.
+                  The registry ID associated with the request.
 
                   Regex Pattern: `^[0-9]{12}$`
                 type: string
               replicationConfiguration:
-                description: The replication configuration for a registry.
+                description: An object representing the replication configuration
+                  for a registry.
                 properties:
                   rules:
-                    description: An array of objects representing the replication
-                      rules for a replication configuration.
                     items:
-                      description: ReplicationRule represents a single replication
-                        rule
+                      description: |-
+                        An array of objects representing the replication destinations and repository
+                        filters for a replication configuration.
                       properties:
                         destinations:
-                          description: An array of objects representing the destination
-                            for a replication rule.
                           items:
                             description: An array of objects representing the destination
                               for a replication rule.
                             properties:
-                              registryID:
-                                description: The Amazon Web Services account ID of the registry to replicate to.
-                                type: string
                               region:
-                                description: The Region to replicate to.
+                                type: string
+                              registryID:
                                 type: string
                             type: object
                           type: array
                         repositoryFilters:
-                          description: An array of objects representing the filters
-                            for a replication rule.
                           items:
-                            description: RepositoryFilter represents a filter for
-                              repositories in replication rules
+                            description: |-
+                              The filter settings used with image replication. Specifying a repository
+                              filter to a replication rule provides a method for controlling which repositories
+                              in a private registry are replicated. If no filters are added, the contents
+                              of all repositories are replicated.
                             properties:
                               filter:
-                                description: The repository filter details.
                                 type: string
                               filterType:
-                                description: The repository filter type.
                                 type: string
-                            required:
-                            - filter
-                            - filterType
                             type: object
                           type: array
-                      required:
-                      - destinations
                       type: object
                     type: array
-                required:
-                - rules
                 type: object
             required:
             - replicationConfiguration
@@ -135,6 +121,10 @@ spec:
                     description: |-
                       OwnerAccountID is the AWS Account ID of the account that owns the
                       backend AWS service API resource.
+                    type: string
+                  partition:
+                    description: Partition is the AWS partition in which the resource
+                      exists or will exist
                     type: string
                   region:
                     description: Region is the AWS region in which the resource exists
@@ -165,6 +155,13 @@ spec:
                       description: A human readable message indicating details about
                         the transition.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration
+                        is 9, the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
                     reason:
                       description: The reason for the condition's last transition.
                       type: string

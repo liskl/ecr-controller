@@ -17,16 +17,15 @@ package repository
 
 import (
 	"bytes"
-	"reflect"
 
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
 	acktags "github.com/aws-controllers-k8s/runtime/pkg/tags"
+	"k8s.io/apimachinery/pkg/api/equality"
 )
 
 // Hack to avoid import errors during build...
 var (
 	_ = &bytes.Buffer{}
-	_ = &reflect.Method{}
 	_ = &acktags.Tags{}
 )
 
@@ -83,14 +82,14 @@ func newResourceDelta(
 	if len(a.ko.Spec.ImageTagMutabilityExclusionFilters) != len(b.ko.Spec.ImageTagMutabilityExclusionFilters) {
 		delta.Add("Spec.ImageTagMutabilityExclusionFilters", a.ko.Spec.ImageTagMutabilityExclusionFilters, b.ko.Spec.ImageTagMutabilityExclusionFilters)
 	} else if len(a.ko.Spec.ImageTagMutabilityExclusionFilters) > 0 {
-		if !reflect.DeepEqual(a.ko.Spec.ImageTagMutabilityExclusionFilters, b.ko.Spec.ImageTagMutabilityExclusionFilters) {
+		if !equality.Semantic.Equalities.DeepEqual(a.ko.Spec.ImageTagMutabilityExclusionFilters, b.ko.Spec.ImageTagMutabilityExclusionFilters) {
 			delta.Add("Spec.ImageTagMutabilityExclusionFilters", a.ko.Spec.ImageTagMutabilityExclusionFilters, b.ko.Spec.ImageTagMutabilityExclusionFilters)
 		}
 	}
 	if ackcompare.HasNilDifference(a.ko.Spec.LifecyclePolicy, b.ko.Spec.LifecyclePolicy) {
 		delta.Add("Spec.LifecyclePolicy", a.ko.Spec.LifecyclePolicy, b.ko.Spec.LifecyclePolicy)
 	} else if a.ko.Spec.LifecyclePolicy != nil && b.ko.Spec.LifecyclePolicy != nil {
-		if *a.ko.Spec.LifecyclePolicy != *b.ko.Spec.LifecyclePolicy {
+		if equal, err := ackcompare.DocumentEqual(*a.ko.Spec.LifecyclePolicy, *b.ko.Spec.LifecyclePolicy); err != nil || !equal {
 			delta.Add("Spec.LifecyclePolicy", a.ko.Spec.LifecyclePolicy, b.ko.Spec.LifecyclePolicy)
 		}
 	}
@@ -104,7 +103,7 @@ func newResourceDelta(
 	if ackcompare.HasNilDifference(a.ko.Spec.Policy, b.ko.Spec.Policy) {
 		delta.Add("Spec.Policy", a.ko.Spec.Policy, b.ko.Spec.Policy)
 	} else if a.ko.Spec.Policy != nil && b.ko.Spec.Policy != nil {
-		if *a.ko.Spec.Policy != *b.ko.Spec.Policy {
+		if equal, err := ackcompare.IAMPolicyDocumentEqual(*a.ko.Spec.Policy, *b.ko.Spec.Policy); err != nil || !equal {
 			delta.Add("Spec.Policy", a.ko.Spec.Policy, b.ko.Spec.Policy)
 		}
 	}

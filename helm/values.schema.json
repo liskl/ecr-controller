@@ -171,8 +171,15 @@
         "region": {
           "type": "string"
         },
-        "endpoint": {
+        "endpoint_url": {
           "type": "string"
+        },
+        "identity_endpoint_url": {
+          "type": "string"
+        },
+        "allow_unsafe_aws_endpoint_urls": {
+          "type": "boolean",
+          "default": false
         },
         "credentials": {
           "description": "AWS credentials information",
@@ -263,6 +270,26 @@
       },
       "type": "object"
     },
+    "enableCARM": {
+      "description": "Parameter to enable or disable cross account resource management.",
+      "type": "boolean",
+      "default": true
+   },
+    "enableCrossNamespace": {
+      "description": "Enable cross-namespace behavior (resource references, secret references, field exports). When false, the controller rejects any operation that crosses namespace boundaries.",
+      "type": "boolean",
+      "default": false
+   },
+    "lazyBindReconcilers": {
+      "description": "Defer binding reconcilers for CRDs that are not installed until they become available.",
+      "type": "boolean",
+      "default": false
+   },
+    "lazyBindRetryInterval": {
+      "description": "How often to check for missing CRDs when lazyBindReconcilers is true, as a Go duration (e.g. 10s, 1m).",
+      "type": "string",
+      "default": "10s"
+   },
     "serviceAccount": {
       "description": "ServiceAccount settings",
       "properties": {

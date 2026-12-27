@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.18.0
+    controller-gen.kubebuilder.io/version: v0.19.0
   name: repositories.ecr.services.k8s.aws
 spec:
   group: ecr.services.k8s.aws
@@ -61,9 +61,27 @@ spec:
                     type: string
                   kmsKey:
                     type: string
+                  kmsKeyRef:
+                    description: Reference field for KMSKey
+                    properties:
+                      from:
+                        description: |-
+                          AWSResourceReference provides all the values necessary to reference another
+                          k8s resource for finding the identifier(Id/ARN/Name)
+                        properties:
+                          name:
+                            type: string
+                          namespace:
+                            type: string
+                        type: object
+                    type: object
                 type: object
               imageScanningConfiguration:
                 description: |-
+                  The imageScanningConfiguration parameter is being deprecated, in favor of
+                  specifying the image scanning configuration at the registry level. For more
+                  information, see PutRegistryScanningConfiguration.
+
                   The image scanning configuration for the repository. This determines whether
                   images are scanned for known vulnerabilities after being pushed to the repository.
                 properties:
@@ -79,12 +97,12 @@ spec:
                 type: string
               imageTagMutabilityExclusionFilters:
                 description: |-
-                  Creates a repository with a list of filters that define which image tags
-                  can override the default image tag mutability setting.
+                  A list of filters that specify which image tags should be excluded from the
+                  repository's image tag mutability setting.
                 items:
                   description: |-
-                    Overrides the default image tag mutability setting of the repository for
-                    image tags that match the specified filters.
+                    A filter that specifies which image tags should be excluded from the repository's
+                    image tag mutability setting.
                   properties:
                     filter:
                       type: string
@@ -166,6 +184,10 @@ spec:
                       OwnerAccountID is the AWS Account ID of the account that owns the
                       backend AWS service API resource.
                     type: string
+                  partition:
+                    description: Partition is the AWS partition in which the resource
+                      exists or will exist
+                    type: string
                   region:
                     description: Region is the AWS region in which the resource exists
                       or will exist.
@@ -195,6 +217,13 @@ spec:
                       description: A human readable message indicating details about
                         the transition.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration
+                        is 9, the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
                     reason:
                       description: The reason for the condition's last transition.
                       type: string

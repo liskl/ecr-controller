@@ -177,6 +177,19 @@ class TestReplicationConfiguration:
             logging.error(f"Failed to get replication configuration: {e}")
             return None
 
+    def delete_and_verify_replication_removed(self, ecr_client, resource_ref):
+        """Delete the resource and check the controller itself emptied the registry.
+
+        Call this before any direct cleanup through the ECR API, which would hide
+        a controller that leaves replication running.
+        """
+        _, deleted = k8s.delete_custom_resource(resource_ref)
+        assert deleted, "ReplicationConfiguration was not removed from Kubernetes"
+        time.sleep(DELETE_WAIT_AFTER_SECONDS)
+
+        config = ecr_client.describe_registry()["replicationConfiguration"]
+        assert config["rules"] == [], f"Replication still active after delete: {config}"
+
     def test_replication_configuration_complete_lifecycle(self, ecr_client):
         """Test complete lifecycle: create → update → multiple rules → delete"""
         registry_id = get_account_id()
@@ -298,8 +311,7 @@ class TestReplicationConfiguration:
         logging.info("✓ UPDATE phase completed successfully")
 
         # Clean up the single resource
-        k8s.delete_custom_resource(resource_ref)
-        time.sleep(DELETE_WAIT_AFTER_SECONDS)
+        self.delete_and_verify_replication_removed(ecr_client, resource_ref)
 
         # === MULTIPLE RULES PHASE ===
         logging.info("=== MULTIPLE RULES PHASE ===")
@@ -384,8 +396,7 @@ class TestReplicationConfiguration:
         logging.info("✓ MULTIPLE RULES phase completed successfully")
 
         # Clean up multiple rules resource
-        k8s.delete_custom_resource(multi_ref)
-        time.sleep(DELETE_WAIT_AFTER_SECONDS)
+        self.delete_and_verify_replication_removed(ecr_client, multi_ref)
 
         # === FINAL CLEANUP ===
         logging.info("=== FINAL CLEANUP ===")

@@ -17,26 +17,32 @@ package replication_configuration
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
+	ackcondition "github.com/aws-controllers-k8s/runtime/pkg/condition"
 	ackcfg "github.com/aws-controllers-k8s/runtime/pkg/config"
+	ackerr "github.com/aws-controllers-k8s/runtime/pkg/errors"
 	ackmetrics "github.com/aws-controllers-k8s/runtime/pkg/metrics"
+	ackrequeue "github.com/aws-controllers-k8s/runtime/pkg/requeue"
 	ackrt "github.com/aws-controllers-k8s/runtime/pkg/runtime"
 	ackrtlog "github.com/aws-controllers-k8s/runtime/pkg/runtime/log"
+	acktags "github.com/aws-controllers-k8s/runtime/pkg/tags"
 	acktypes "github.com/aws-controllers-k8s/runtime/pkg/types"
 	ackutil "github.com/aws-controllers-k8s/runtime/pkg/util"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/ecr"
-	"github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/go-logr/logr"
-	rtclient "sigs.k8s.io/controller-runtime/pkg/client"
+	corev1 "k8s.io/api/core/v1"
 
 	svcapitypes "github.com/aws-controllers-k8s/ecr-controller/apis/v1alpha1"
 )
 
 var (
 	_ = ackutil.InStrings
+	_ = acktags.NewTags()
 	_ = ackrt.MissingImageTagValue
 	_ = svcapitypes.ReplicationConfiguration{}
 )
@@ -44,347 +50,344 @@ var (
 // +kubebuilder:rbac:groups=ecr.services.k8s.aws,resources=replicationconfigurations,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=ecr.services.k8s.aws,resources=replicationconfigurations/status,verbs=get;update;patch
 
-// resourceManager is responsible for providing a consistent API to work with
-// ECR API resources.
+var lateInitializeFieldNames = []string{}
+
+// resourceManager is responsible for providing a consistent way to perform
+// CRUD operations in a backend AWS service API for Book custom resources.
 type resourceManager struct {
-	rr           acktypes.AWSResourceReconciler
+	// cfg is a copy of the ackcfg.Config object passed on start of the service
+	// controller
+	cfg ackcfg.Config
+	// clientcfg is a copy of the client configuration passed on start of the
+	// service controller
+	clientcfg aws.Config
+	// log refers to the logr.Logger object handling logging for the service
+	// controller
+	log logr.Logger
+	// metrics contains a collection of Prometheus metric objects that the
+	// service controller and its reconcilers track
+	metrics *ackmetrics.Metrics
+	// rr is the Reconciler which can be used for various utility
+	// functions such as querying for Secret values given a SecretReference
+	rr acktypes.Reconciler
+	// awsAccountID is the AWS account identifier that contains the resources
+	// managed by this resource manager
 	awsAccountID ackv1alpha1.AWSAccountID
-	awsRegion    ackv1alpha1.AWSRegion
-	cfg          ackcfg.Config
-	log          logr.Logger
-	metrics      *ackmetrics.Metrics
-	sdkapi       *svcsdk.Client
+	// The AWS Region that this resource manager targets
+	awsRegion ackv1alpha1.AWSRegion
+	// The AWS Partition that this resource manager targets
+	awsPartition ackv1alpha1.AWSPartition
+	// sdk is a pointer to the AWS service API client exposed by the
+	// aws-sdk-go-v2/services/{alias} package.
+	sdkapi *svcsdk.Client
 }
 
-// ReadOne returns resource state for a specific PK.
+// concreteResource returns a pointer to a resource from the supplied
+// generic AWSResource interface
+func (rm *resourceManager) concreteResource(
+	res acktypes.AWSResource,
+) *resource {
+	// cast the generic interface into a pointer type specific to the concrete
+	// implementing resource type managed by this resource manager
+	return res.(*resource)
+}
+
+// ReadOne returns the currently-observed state of the supplied AWSResource in
+// the backend AWS service API.
 func (rm *resourceManager) ReadOne(
 	ctx context.Context,
-	r acktypes.AWSResource,
+	res acktypes.AWSResource,
 ) (acktypes.AWSResource, error) {
-	var err error
-	rlog := ackrtlog.FromContext(ctx)
-	exit := rlog.Trace("rm.ReadOne")
-	defer func() { exit(err) }()
-
-	res := r.(*resource)
-
-	input := &svcsdk.DescribeRegistryInput{}
-	// Note: DescribeRegistry doesn't take RegistryId parameter in the input
-
-	resp, err := rm.sdkapi.DescribeRegistry(ctx, input)
-	rm.metrics.RecordAPICall("READ_ONE", "DescribeRegistry", err)
+	r := rm.concreteResource(res)
+	if r.ko == nil {
+		// Should never happen... if it does, it's buggy code.
+		panic("resource manager's ReadOne() method received resource with nil CR object")
+	}
+	observed, err := rm.sdkFind(ctx, r)
+	mirrorAWSTags(r, observed)
 	if err != nil {
-		rlog.Info("ReadOne: DescribeRegistry failed", "error", err)
-		return nil, err
+		if observed != nil {
+			return rm.onError(observed, err)
+		}
+		return rm.onError(r, err)
 	}
-
-	rlog.Info("ReadOne: DescribeRegistry succeeded")
-
-	// Create a new resource with the response data
-	ko := res.ko.DeepCopy()
-	if resp.ReplicationConfiguration != nil {
-		rlog.Info("ReadOne: Found AWS replication config", "rulesCount", len(resp.ReplicationConfiguration.Rules))
-
-		// Convert AWS SDK type to our API type, even if rules array is empty
-		var rules []*svcapitypes.ReplicationRule
-		if len(resp.ReplicationConfiguration.Rules) > 0 {
-			rules = make([]*svcapitypes.ReplicationRule, len(resp.ReplicationConfiguration.Rules))
-
-			for i, awsRule := range resp.ReplicationConfiguration.Rules {
-				// Convert destinations
-				destinations := make([]*svcapitypes.ReplicationDestination, len(awsRule.Destinations))
-				for j, awsDest := range awsRule.Destinations {
-					destinations[j] = &svcapitypes.ReplicationDestination{
-						RegistryID: awsDest.RegistryId,
-						Region:     awsDest.Region,
-					}
-				}
-
-				// Convert repository filters
-				var repositoryFilters []*svcapitypes.RepositoryFilter
-				if awsRule.RepositoryFilters != nil {
-					repositoryFilters = make([]*svcapitypes.RepositoryFilter, len(awsRule.RepositoryFilters))
-					for k, awsFilter := range awsRule.RepositoryFilters {
-						filterType := string(awsFilter.FilterType)
-						repositoryFilters[k] = &svcapitypes.RepositoryFilter{
-							Filter:     awsFilter.Filter,
-							FilterType: &filterType,
-						}
-					}
-				}
-
-				rules[i] = &svcapitypes.ReplicationRule{
-					Destinations:      destinations,
-					RepositoryFilters: repositoryFilters,
-				}
-			}
-		} else {
-			rlog.Info("ReadOne: Found empty replication configuration, returning resource with empty rules")
-		}
-
-		ko.Spec.ReplicationConfiguration = &svcapitypes.ReplicationConfigurationForRegistry{
-			Rules: rules,
-		}
-		rlog.Info("ReadOne: Returning resource with rules", "rulesCount", len(rules))
-	} else {
-		// If there's no replication configuration in AWS at all, return empty rules
-		rlog.Info("ReadOne: No replication configuration in AWS, returning resource with empty rules")
-		ko.Spec.ReplicationConfiguration = &svcapitypes.ReplicationConfigurationForRegistry{
-			Rules: []*svcapitypes.ReplicationRule{},
-		}
-	}
-
-	return newResource(rm.rr, ko), nil
+	return rm.onSuccess(observed)
 }
 
-// Create creates a resource
+// Create attempts to create the supplied AWSResource in the backend AWS
+// service API, returning an AWSResource representing the newly-created
+// resource
 func (rm *resourceManager) Create(
 	ctx context.Context,
-	desired acktypes.AWSResource,
-) (created acktypes.AWSResource, cErr error) {
-	var err error
-	rlog := ackrtlog.FromContext(ctx)
-	exit := rlog.Trace("rm.Create")
-	defer func() { exit(err) }()
-
-	res := desired.(*resource)
-
-	input := &svcsdk.PutReplicationConfigurationInput{}
-
-	// Debug logging - check current AWS state before modification
-	rlog.Info("Create: Processing resource", "name", res.ko.GetName(), "namespace", res.ko.GetNamespace())
-	
-	// First, check what's currently in AWS
-	currentResp, currentErr := rm.sdkapi.DescribeRegistry(ctx, &svcsdk.DescribeRegistryInput{})
-	if currentErr != nil {
-		rlog.Info("Create: Failed to describe current registry state", "error", currentErr)
-	} else {
-		if currentResp.ReplicationConfiguration != nil {
-			rlog.Info("Create: Current AWS replication config", "currentRulesCount", len(currentResp.ReplicationConfiguration.Rules))
-			for i, rule := range currentResp.ReplicationConfiguration.Rules {
-				rlog.Info("Create: Current AWS rule", "ruleIndex", i, "destinationsCount", len(rule.Destinations), "filtersCount", len(rule.RepositoryFilters))
-			}
-		} else {
-			rlog.Info("Create: No current replication configuration in AWS")
-		}
+	res acktypes.AWSResource,
+) (acktypes.AWSResource, error) {
+	r := rm.concreteResource(res)
+	if r.ko == nil {
+		// Should never happen... if it does, it's buggy code.
+		panic("resource manager's Create() method received resource with nil CR object")
 	}
-	
-	// Debug our desired state
-	rlog.Info("Create: ReplicationConfiguration spec", "spec", res.ko.Spec)
-	if res.ko.Spec.ReplicationConfiguration != nil {
-		rlog.Info("Create: Found replication configuration", "rulesCount", len(res.ko.Spec.ReplicationConfiguration.Rules))
-		for i, rule := range res.ko.Spec.ReplicationConfiguration.Rules {
-			rlog.Info("Create: Desired rule", "ruleIndex", i, "destinationsCount", len(rule.Destinations), "filtersCount", len(rule.RepositoryFilters))
-		}
-	} else {
-		rlog.Info("Create: No replication configuration in spec")
-	}
-
-	// Convert our API type to AWS SDK type
-	if res.ko.Spec.ReplicationConfiguration != nil {
-		rules := make([]types.ReplicationRule, len(res.ko.Spec.ReplicationConfiguration.Rules))
-		
-		for i, rule := range res.ko.Spec.ReplicationConfiguration.Rules {
-			// Convert destinations
-			destinations := make([]types.ReplicationDestination, len(rule.Destinations))
-			for j, dest := range rule.Destinations {
-				destinations[j] = types.ReplicationDestination{
-					RegistryId: dest.RegistryID,
-					Region:     dest.Region,
-				}
-			}
-			
-			// Convert repository filters
-			var repositoryFilters []types.RepositoryFilter
-			if rule.RepositoryFilters != nil {
-				repositoryFilters = make([]types.RepositoryFilter, len(rule.RepositoryFilters))
-				for k, filter := range rule.RepositoryFilters {
-					repositoryFilters[k] = types.RepositoryFilter{
-						Filter:     filter.Filter,
-						FilterType: types.RepositoryFilterType(*filter.FilterType),
-					}
-				}
-			}
-			
-			rules[i] = types.ReplicationRule{
-				Destinations:      destinations,
-				RepositoryFilters: repositoryFilters,
-			}
-		}
-		
-		input.ReplicationConfiguration = &types.ReplicationConfiguration{
-			Rules: rules,
-		}
-		
-		rlog.Info("Create: Sending to AWS", "rulesCount", len(rules))
-	} else {
-		rlog.Info("Create: Sending empty replication configuration to AWS")
-	}
-
-	_, err = rm.sdkapi.PutReplicationConfiguration(ctx, input)
-	rm.metrics.RecordAPICall("CREATE", "PutReplicationConfiguration", err)
+	created, err := rm.sdkCreate(ctx, r)
 	if err != nil {
-		rlog.Info("Create: PutReplicationConfiguration failed", "error", err)
-		return nil, err
-	}
-	
-	rlog.Info("Create: PutReplicationConfiguration succeeded")
-
-	// Check AWS state immediately after our call
-	afterResp, afterErr := rm.sdkapi.DescribeRegistry(ctx, &svcsdk.DescribeRegistryInput{})
-	if afterErr != nil {
-		rlog.Info("Create: Failed to describe registry state after PUT", "error", afterErr)
-	} else {
-		if afterResp.ReplicationConfiguration != nil {
-			rlog.Info("Create: AWS replication config after PUT", "rulesCount", len(afterResp.ReplicationConfiguration.Rules))
-			for i, rule := range afterResp.ReplicationConfiguration.Rules {
-				rlog.Info("Create: AWS rule after PUT", "ruleIndex", i, "destinationsCount", len(rule.Destinations), "filtersCount", len(rule.RepositoryFilters))
-			}
-		} else {
-			rlog.Info("Create: No replication configuration in AWS after PUT")
+		if created != nil {
+			return rm.onError(created, err)
 		}
+		return rm.onError(r, err)
 	}
-
-	// Read back the created resource
-	return rm.ReadOne(ctx, desired)
+	return rm.onSuccess(created)
 }
 
-// Update modifies a resource
+// Update attempts to mutate the supplied desired AWSResource in the backend AWS
+// service API, returning an AWSResource representing the newly-mutated
+// resource.
+// Note for specialized logic implementers can check to see how the latest
+// observed resource differs from the supplied desired state. The
+// higher-level reonciler determines whether or not the desired differs
+// from the latest observed and decides whether to call the resource
+// manager's Update method
 func (rm *resourceManager) Update(
 	ctx context.Context,
-	desired acktypes.AWSResource,
-	latest acktypes.AWSResource,
+	resDesired acktypes.AWSResource,
+	resLatest acktypes.AWSResource,
 	delta *ackcompare.Delta,
-) (updated acktypes.AWSResource, uErr error) {
-	// Same as create for replication configuration - it's a put operation
-	return rm.Create(ctx, desired)
+) (acktypes.AWSResource, error) {
+	desired := rm.concreteResource(resDesired)
+	latest := rm.concreteResource(resLatest)
+	if desired.ko == nil || latest.ko == nil {
+		// Should never happen... if it does, it's buggy code.
+		panic("resource manager's Update() method received resource with nil CR object")
+	}
+	updated, err := rm.sdkUpdate(ctx, desired, latest, delta)
+	if err != nil {
+		if updated != nil {
+			return rm.onError(updated, err)
+		}
+		return rm.onError(latest, err)
+	}
+	return rm.onSuccess(updated)
 }
 
-// Delete removes a resource
+// Delete attempts to destroy the supplied AWSResource in the backend AWS
+// service API, returning an AWSResource representing the
+// resource being deleted (if delete is asynchronous and takes time)
 func (rm *resourceManager) Delete(
 	ctx context.Context,
-	desired acktypes.AWSResource,
+	res acktypes.AWSResource,
 ) (acktypes.AWSResource, error) {
-	var err error
-	var rlog = ackrtlog.FromContext(ctx)
-	exit := rlog.Trace("rm.Delete")
-	defer func() { exit(err) }()
-
-	_ = desired.(*resource)
-
-	// Delete replication configuration by putting an empty configuration
-	input := &svcsdk.PutReplicationConfigurationInput{
-		ReplicationConfiguration: &types.ReplicationConfiguration{
-			Rules: []types.ReplicationRule{},
-		},
+	r := rm.concreteResource(res)
+	if r.ko == nil {
+		// Should never happen... if it does, it's buggy code.
+		panic("resource manager's Update() method received resource with nil CR object")
 	}
-
-	_, err = rm.sdkapi.PutReplicationConfiguration(ctx, input)
-	rm.metrics.RecordAPICall("DELETE", "PutReplicationConfiguration", err)
+	observed, err := rm.sdkDelete(ctx, r)
 	if err != nil {
-		return nil, err
+		if observed != nil {
+			return rm.onError(observed, err)
+		}
+		return rm.onError(r, err)
 	}
-	return desired, nil
+
+	return rm.onSuccess(observed)
 }
 
-// ClearResolvedReferences clears resolved references
-func (rm *resourceManager) ClearResolvedReferences(
-	r acktypes.AWSResource,
-) acktypes.AWSResource {
-	return r
-}
-
-// ARNFromName returns an AWS resource ARN from the supplied name
+// ARNFromName returns an AWS Resource Name from a given string name. This
+// is useful for constructing ARNs for APIs that require ARNs in their
+// GetAttributes operations but all we have (for new CRs at least) is a
+// name for the resource
 func (rm *resourceManager) ARNFromName(name string) string {
-	return ""
+	return fmt.Sprintf(
+		"arn:%s:ecr:%s:%s:%s",
+		rm.awsPartition,
+		rm.awsRegion,
+		rm.awsAccountID,
+		name,
+	)
 }
 
-// LateInitialize sets the late-initialized values from the AWS resource
+// LateInitialize returns an acktypes.AWSResource after setting the late initialized
+// fields from the readOne call. This method will initialize the optional fields
+// which were not provided by the k8s user but were defaulted by the AWS service.
+// If there are no such fields to be initialized, the returned object is similar to
+// object passed in the parameter.
 func (rm *resourceManager) LateInitialize(
 	ctx context.Context,
 	latest acktypes.AWSResource,
 ) (acktypes.AWSResource, error) {
-	return latest, nil
+	rlog := ackrtlog.FromContext(ctx)
+	// If there are no fields to late initialize, do nothing
+	if len(lateInitializeFieldNames) == 0 {
+		rlog.Debug("no late initialization required.")
+		return latest, nil
+	}
+	latestCopy := latest.DeepCopy()
+	lateInitConditionReason := ""
+	lateInitConditionMessage := ""
+	observed, err := rm.ReadOne(ctx, latestCopy)
+	if err != nil {
+		lateInitConditionMessage = "Unable to complete Read operation required for late initialization"
+		lateInitConditionReason = "Late Initialization Failure"
+		ackcondition.SetLateInitialized(latestCopy, corev1.ConditionFalse, &lateInitConditionMessage, &lateInitConditionReason)
+		ackcondition.SetSynced(latestCopy, corev1.ConditionFalse, nil, nil)
+		return latestCopy, err
+	}
+	lateInitializedRes := rm.lateInitializeFromReadOneOutput(observed, latestCopy)
+	incompleteInitialization := rm.incompleteLateInitialization(lateInitializedRes)
+	if incompleteInitialization {
+		// Add the condition with LateInitialized=False
+		lateInitConditionMessage = "Late initialization did not complete, requeuing with delay of 5 seconds"
+		lateInitConditionReason = "Delayed Late Initialization"
+		ackcondition.SetLateInitialized(lateInitializedRes, corev1.ConditionFalse, &lateInitConditionMessage, &lateInitConditionReason)
+		ackcondition.SetSynced(lateInitializedRes, corev1.ConditionFalse, nil, nil)
+		return lateInitializedRes, ackrequeue.NeededAfter(nil, time.Duration(5)*time.Second)
+	}
+	// Set LateInitialized condition to True
+	lateInitConditionMessage = "Late initialization successful"
+	lateInitConditionReason = "Late initialization successful"
+	ackcondition.SetLateInitialized(lateInitializedRes, corev1.ConditionTrue, &lateInitConditionMessage, &lateInitConditionReason)
+	return lateInitializedRes, nil
+}
+
+// incompleteLateInitialization return true if there are fields which were supposed to be
+// late initialized but are not. If all the fields are late initialized, false is returned
+func (rm *resourceManager) incompleteLateInitialization(
+	res acktypes.AWSResource,
+) bool {
+	return false
+}
+
+// lateInitializeFromReadOneOutput late initializes the 'latest' resource from the 'observed'
+// resource and returns 'latest' resource
+func (rm *resourceManager) lateInitializeFromReadOneOutput(
+	observed acktypes.AWSResource,
+	latest acktypes.AWSResource,
+) acktypes.AWSResource {
+	return latest
+}
+
+// IsSynced returns true if the resource is synced.
+func (rm *resourceManager) IsSynced(ctx context.Context, res acktypes.AWSResource) (bool, error) {
+	r := rm.concreteResource(res)
+	if r.ko == nil {
+		// Should never happen... if it does, it's buggy code.
+		panic("resource manager's IsSynced() method received resource with nil CR object")
+	}
+
+	return true, nil
 }
 
 // EnsureTags ensures that tags are present inside the AWSResource.
+// If the AWSResource does not have any existing resource tags, the 'tags'
+// field is initialized and the controller tags are added.
+// If the AWSResource has existing resource tags, then controller tags are
+// added to the existing resource tags without overriding them.
+// If the AWSResource does not support tags, only then the controller tags
+// will not be added to the AWSResource.
 func (rm *resourceManager) EnsureTags(
 	ctx context.Context,
-	r acktypes.AWSResource,
+	res acktypes.AWSResource,
 	md acktypes.ServiceControllerMetadata,
 ) error {
-	// ReplicationConfiguration doesn't support tags
+
 	return nil
 }
 
-// FilterSystemTags filters out system tags from the resource
-func (rm *resourceManager) FilterSystemTags(
-	r acktypes.AWSResource,
-) {
-	// ReplicationConfiguration doesn't support tags - no-op
+// FilterSystemTags removes system-managed tags from the resource's tag collection
+// to prevent the controller from attempting to manage them. This includes:
+//   - Tags with keys starting with "aws:" (AWS-managed system tags)
+//   - Tags specified via the --resource-tags startup flag (controller-level tags)
+//   - Tags injected by AWS services (e.g., CloudFormation, EKS, etc.)
+//
+// This filtering is essential because:
+//  1. AWS services automatically add system tags that cannot be modified by users
+//  2. Attempting to remove these tags would result in API errors
+//  3. The controller should only manage user-defined tags, not system tags
+//
+// Must be called after each Read operation to ensure the resource state
+// reflects only manageable tags. This prevents unnecessary update attempts
+// and maintains consistency between desired and actual resource state.
+//
+// Example system tags that are filtered:
+//   - aws:cloudformation:stack-name (CloudFormation)
+//   - aws:eks:cluster-name (EKS)
+//   - services.k8s.aws/* (Kubernetes-managed)
+func (rm *resourceManager) FilterSystemTags(res acktypes.AWSResource, systemTags []string) {
+
 }
 
-// IsSynced returns true if the resource is synced
-func (rm *resourceManager) IsSynced(ctx context.Context, r acktypes.AWSResource) (bool, error) {
-	var err error
-	rlog := ackrtlog.FromContext(ctx)
-	exit := rlog.Trace("rm.IsSynced")
-	defer func() { exit(err) }()
+// mirrorAWSTags ensures that AWS tags are included in the desired resource
+// if they are present in the latest resource. This will ensure that the
+// aws tags are not present in a diff. The logic of the controller will
+// ensure these tags aren't patched to the resource in the cluster, and
+// will only be present to make sure we don't try to remove these tags.
+//
+// Although there are a lot of similarities between this function and
+// EnsureTags, they are very much different.
+// While EnsureTags tries to make sure the resource contains the controller
+// tags, mirrowAWSTags tries to make sure tags injected by AWS are mirrored
+// from the latest resoruce to the desired resource.
+func mirrorAWSTags(a *resource, b *resource) {
 
-	res := r.(*resource)
-
-	// Read current AWS state to compare with desired
-	latest, err := rm.ReadOne(ctx, r)
-	if err != nil {
-		rlog.Info("IsSynced: Failed to read AWS state", "error", err)
-		return false, err
-	}
-
-	latestRes := latest.(*resource)
-
-	// Compare desired vs actual using delta
-	delta := newResourceDelta(res, latestRes)
-	if len(delta.Differences) == 0 {
-		rlog.Info("IsSynced: Resource is synced - no differences found")
-		return true, nil
-	}
-
-	rlog.Info("IsSynced: Resource not synced", "differences", len(delta.Differences))
-	for _, diff := range delta.Differences {
-		rlog.Info("IsSynced: Difference found", "path", diff.Path, "desired", diff.A, "actual", diff.B)
-	}
-
-	return false, nil
-}
-
-// ResolveReferences resolves references in the resource
-func (rm *resourceManager) ResolveReferences(
-	ctx context.Context,
-	reader rtclient.Reader,
-	r acktypes.AWSResource,
-) (acktypes.AWSResource, bool, error) {
-	return r, false, nil // No references to resolve for ReplicationConfiguration
 }
 
 // newResourceManager returns a new struct implementing
-// acktypes.AWSResourceManager that handles CRUD operations on the supplied
-// resource.
+// acktypes.AWSResourceManager
+// This is for AWS-SDK-GO-V2 - Created newResourceManager With AWS sdk-Go-ClientV2
 func newResourceManager(
 	cfg ackcfg.Config,
 	clientcfg aws.Config,
 	log logr.Logger,
 	metrics *ackmetrics.Metrics,
 	rr acktypes.Reconciler,
-	awsAccountID ackv1alpha1.AWSAccountID,
-	awsRegion ackv1alpha1.AWSRegion,
+	id ackv1alpha1.AWSAccountID,
+	region ackv1alpha1.AWSRegion,
 ) (*resourceManager, error) {
 	return &resourceManager{
-		rr:           rr.(acktypes.AWSResourceReconciler),
-		awsAccountID: awsAccountID,
-		awsRegion:    awsRegion,
 		cfg:          cfg,
+		clientcfg:    clientcfg,
 		log:          log,
 		metrics:      metrics,
+		rr:           rr,
+		awsAccountID: id,
+		awsRegion:    region,
+		awsPartition: ackv1alpha1.AWSPartition(cfg.Partition),
 		sdkapi:       svcsdk.NewFromConfig(clientcfg),
 	}, nil
+}
+
+// onError updates resource conditions and returns updated resource
+// it returns nil if no condition is updated.
+func (rm *resourceManager) onError(
+	r *resource,
+	err error,
+) (acktypes.AWSResource, error) {
+	if r == nil {
+		return nil, err
+	}
+	r1, updated := rm.updateConditions(r, false, err)
+	if !updated {
+		return r, err
+	}
+	for _, condition := range r1.Conditions() {
+		if condition.Type == ackv1alpha1.ConditionTypeTerminal &&
+			condition.Status == corev1.ConditionTrue {
+			// resource is in Terminal condition
+			// return Terminal error
+			return r1, ackerr.Terminal
+		}
+	}
+	return r1, err
+}
+
+// onSuccess updates resource conditions and returns updated resource
+// it returns the supplied resource if no condition is updated.
+func (rm *resourceManager) onSuccess(
+	r *resource,
+) (acktypes.AWSResource, error) {
+	if r == nil {
+		return nil, nil
+	}
+	r1, updated := rm.updateConditions(r, true, nil)
+	if !updated {
+		return r, nil
+	}
+	return r1, nil
 }

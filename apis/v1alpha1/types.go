@@ -17,21 +17,21 @@ package v1alpha1
 
 import (
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
-	"github.com/aws/aws-sdk-go/aws"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // Hack to avoid import errors during build...
 var (
 	_ = &metav1.Time{}
-	_ = &aws.JSONValue{}
 	_ = ackv1alpha1.AWSAccountID("")
 )
 
 // The image details of the Amazon ECR container image.
 type AWSECRContainerImageDetails struct {
-	Registry       *string `json:"registry,omitempty"`
-	RepositoryName *string `json:"repositoryName,omitempty"`
+	LastInUseAt    *metav1.Time `json:"lastInUseAt,omitempty"`
+	PushedAt       *metav1.Time `json:"pushedAt,omitempty"`
+	Registry       *string      `json:"registry,omitempty"`
+	RepositoryName *string      `json:"repositoryName,omitempty"`
 }
 
 // The encryption configuration for the repository. This determines how the
@@ -50,17 +50,25 @@ type AWSECRContainerImageDetails struct {
 type EncryptionConfiguration struct {
 	EncryptionType *string `json:"encryptionType,omitempty"`
 	KMSKey         *string `json:"kmsKey,omitempty"`
+	// Reference field for KMSKey
+	KMSKeyRef *ackv1alpha1.AWSResourceReferenceWrapper `json:"kmsKeyRef,omitempty"`
 }
 
 // The encryption configuration to associate with the repository creation template.
 type EncryptionConfigurationForRepositoryCreationTemplate struct {
 	EncryptionType *string `json:"encryptionType,omitempty"`
+	KMSKey         *string `json:"kmsKey,omitempty"`
+	// Reference field for KMSKey
+	KMSKeyRef *ackv1alpha1.AWSResourceReferenceWrapper `json:"kmsKeyRef,omitempty"`
 }
 
 // The details of an enhanced image scan. This is returned when enhanced scanning
 // is enabled for your private registry.
 type EnhancedImageScanFinding struct {
-	AWSAccountID *string `json:"awsAccountID,omitempty"`
+	AWSAccountID    *string      `json:"awsAccountID,omitempty"`
+	FirstObservedAt *metav1.Time `json:"firstObservedAt,omitempty"`
+	LastObservedAt  *metav1.Time `json:"lastObservedAt,omitempty"`
+	UpdatedAt       *metav1.Time `json:"updatedAt,omitempty"`
 }
 
 // An object representing an Amazon ECR image.
@@ -77,6 +85,7 @@ type ImageDetail struct {
 
 // The status of the replication process for an image.
 type ImageReplicationStatus struct {
+	Region     *string `json:"region,omitempty"`
 	RegistryID *string `json:"registryID,omitempty"`
 }
 
@@ -90,8 +99,8 @@ type ImageScanningConfiguration struct {
 	ScanOnPush *bool `json:"scanOnPush,omitempty"`
 }
 
-// Overrides the default image tag mutability setting of the repository for
-// image tags that match the specified filters.
+// A filter that specifies which image tags should be excluded from the repository's
+// image tag mutability setting.
 type ImageTagMutabilityExclusionFilter struct {
 	Filter     *string `json:"filter,omitempty"`
 	FilterType *string `json:"filterType,omitempty"`
@@ -99,7 +108,9 @@ type ImageTagMutabilityExclusionFilter struct {
 
 // Information about a package vulnerability finding.
 type PackageVulnerabilityDetails struct {
-	SourceURL *string `json:"sourceURL,omitempty"`
+	SourceURL       *string      `json:"sourceURL,omitempty"`
+	VendorCreatedAt *metav1.Time `json:"vendorCreatedAt,omitempty"`
+	VendorUpdatedAt *metav1.Time `json:"vendorUpdatedAt,omitempty"`
 }
 
 // The details of a pull through cache rule.
@@ -120,19 +131,48 @@ type Recommendation struct {
 	URL *string `json:"url,omitempty"`
 }
 
+// The replication configuration for a registry.
+type ReplicationConfiguration_SDK struct {
+	Rules []*ReplicationRule `json:"rules,omitempty"`
+}
+
 // An array of objects representing the destination for a replication rule.
 type ReplicationDestination struct {
-	RegistryID *string `json:"registryID,omitempty"`
 	Region     *string `json:"region,omitempty"`
+	RegistryID *string `json:"registryID,omitempty"`
+}
+
+// An array of objects representing the replication destinations and repository
+// filters for a replication configuration.
+type ReplicationRule struct {
+	Destinations      []*ReplicationDestination `json:"destinations,omitempty"`
+	RepositoryFilters []*RepositoryFilter       `json:"repositoryFilters,omitempty"`
 }
 
 // The details of the repository creation template associated with the request.
-type RepositoryCreationTemplate struct {
-	CustomRoleARN                      *string                              `json:"customRoleARN,omitempty"`
-	ImageTagMutability                 *string                              `json:"imageTagMutability,omitempty"`
-	ImageTagMutabilityExclusionFilters []*ImageTagMutabilityExclusionFilter `json:"imageTagMutabilityExclusionFilters,omitempty"`
-	RepositoryPolicy                   *string                              `json:"repositoryPolicy,omitempty"`
-	ResourceTags                       []*Tag                               `json:"resourceTags,omitempty"`
+type RepositoryCreationTemplate_SDK struct {
+	AppliedFor    []*string    `json:"appliedFor,omitempty"`
+	CreatedAt     *metav1.Time `json:"createdAt,omitempty"`
+	CustomRoleARN *string      `json:"customRoleARN,omitempty"`
+	Description   *string      `json:"description,omitempty"`
+	// The encryption configuration to associate with the repository creation template.
+	EncryptionConfiguration            *EncryptionConfigurationForRepositoryCreationTemplate `json:"encryptionConfiguration,omitempty"`
+	ImageTagMutability                 *string                                               `json:"imageTagMutability,omitempty"`
+	ImageTagMutabilityExclusionFilters []*ImageTagMutabilityExclusionFilter                  `json:"imageTagMutabilityExclusionFilters,omitempty"`
+	LifecyclePolicy                    *string                                               `json:"lifecyclePolicy,omitempty"`
+	Prefix                             *string                                               `json:"prefix,omitempty"`
+	RepositoryPolicy                   *string                                               `json:"repositoryPolicy,omitempty"`
+	ResourceTags                       []*Tag                                                `json:"resourceTags,omitempty"`
+	UpdatedAt                          *metav1.Time                                          `json:"updatedAt,omitempty"`
+}
+
+// The filter settings used with image replication. Specifying a repository
+// filter to a replication rule provides a method for controlling which repositories
+// in a private registry are replicated. If no filters are added, the contents
+// of all repositories are replicated.
+type RepositoryFilter struct {
+	Filter     *string `json:"filter,omitempty"`
+	FilterType *string `json:"filterType,omitempty"`
 }
 
 // The details of the scanning configuration for a repository.

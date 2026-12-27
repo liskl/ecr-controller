@@ -1,3 +1,19 @@
+operations:
+  CreateRepositoryCreationTemplate:
+    output_wrapper_field_path: RepositoryCreationTemplate
+  UpdateRepositoryCreationTemplate:
+    output_wrapper_field_path: RepositoryCreationTemplate
+  DescribeRepositoryCreationTemplates:
+    output_wrapper_field_path: RepositoryCreationTemplates
+  PutReplicationConfiguration:
+    operation_type:
+    - Create
+    - Update
+    resource_name: ReplicationConfiguration
+  DescribeRegistry:
+    operation_type:
+    - ReadOne
+    resource_name: ReplicationConfiguration
 resources:
   Repository:
     print:
@@ -10,10 +26,12 @@ resources:
           operation: CreateRepository
           path: RepositoryName
       LifecyclePolicy:
+        is_document: true
         from:
           operation: PutLifecyclePolicy
           path: LifecyclePolicyText
       Policy:
+        is_iam_policy: true
         from:
           operation: SetRepositoryPolicy
           path: PolicyText
@@ -29,6 +47,24 @@ resources:
         print:
           name: IMAGE-TAG-MUTABILITY
           index: 1
+      EncryptionConfiguration:
+        late_initialize:
+          skip_incomplete_check: {}
+        set:
+          - method: Create
+            ignore: true
+          - method: Update
+            ignore: true
+      EncryptionConfiguration.EncryptionType:
+        late_initialize:
+          skip_incomplete_check: {}
+      EncryptionConfiguration.KMSKey:
+        late_initialize:
+          skip_incomplete_check: {}
+        references:
+          service_name: kms
+          resource: Key
+          path: Status.ACKResourceMetadata.ARN
     renames:
       operations:
         CreateRepository:
@@ -59,38 +95,24 @@ resources:
     update_operation:
       custom_method_name: customUpdateRepository
   ReplicationConfiguration:
+    print:
+      order_by: index
     fields:
       RegistryID:
         is_primary_key: true
-        is_required: false
-        late_initialize: {}
+        from:
+          operation: DescribeRegistry
+          path: RegistryId
         print:
           name: REGISTRY-ID
           index: 0
-      ReplicationConfiguration:
-        from:
-          operation: PutReplicationConfiguration
-          path: ReplicationConfiguration
-        is_required: true
-    renames:
-      operations:
-        DescribeRegistry:
-          input_fields:
-            RegistryId: RegistryID
-        PutReplicationConfiguration:
-          input_fields:
-            ReplicationConfiguration: ReplicationConfiguration
     hooks:
       sdk_read_one_post_set_output:
         template_path: hooks/replication_configuration/sdk_read_one_post_set_output.go.tpl
-    read_operation:
-      operation_name: DescribeRegistry
-    create_operation:
-      operation_name: PutReplicationConfiguration
-    update_operation:
-      operation_name: PutReplicationConfiguration
     delete_operation:
-      operation_name: PutReplicationConfiguration
+      custom_method_name: customDeleteReplicationConfiguration
+    tags:
+      ignore: true
   PullThroughCacheRule:
     exceptions:
       errors:
@@ -127,6 +149,48 @@ resources:
         - EcrRepositoryPrefix
     tags:
       ignore: true
+  RepositoryCreationTemplate:
+    exceptions:
+      errors:
+        404:
+          code: TemplateNotFoundException
+    fields:
+      Prefix:
+        is_primary_key: true
+        is_immutable: true
+      LifecyclePolicy:
+        is_document: true
+      RepositoryPolicy:
+        is_iam_policy: true
+      CustomRoleARN:
+        references:
+          resource: Role
+          service_name: iam
+          path: Status.ACKResourceMetadata.ARN
+      EncryptionConfiguration:
+        late_initialize:
+          skip_incomplete_check: {}
+        set:
+          - method: Create
+            ignore: true
+          - method: Update
+            ignore: true
+      EncryptionConfiguration.EncryptionType:
+        late_initialize:
+          skip_incomplete_check: {}
+      EncryptionConfiguration.KMSKey:
+        late_initialize:
+          skip_incomplete_check: {}
+        references:
+          service_name: kms
+          resource: Key
+          path: Status.ACKResourceMetadata.ARN
+    list_operation:
+      match_fields:
+        - Prefix
+    tags:
+      ignore: true
 ignore:
-  resource_names:
-  - RepositoryCreationTemplate
+  field_paths:
+    - PutReplicationConfigurationOutput.ReplicationConfiguration
+  resource_names: []

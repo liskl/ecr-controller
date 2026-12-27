@@ -20,41 +20,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// ReplicationRule represents a single replication rule
-type ReplicationRule struct {
-	// An array of objects representing the destination for a replication rule.
-	Destinations []*ReplicationDestination `json:"destinations"`
-	// An array of objects representing the filters for a replication rule.
-	RepositoryFilters []*RepositoryFilter `json:"repositoryFilters,omitempty"`
-}
-
-// RepositoryFilter represents a filter for repositories in replication rules
-type RepositoryFilter struct {
-	// The repository filter details.
-	Filter *string `json:"filter"`
-	// The repository filter type.
-	FilterType *string `json:"filterType"`
-}
-
-// ReplicationConfigurationForRegistry represents the replication configuration for a registry
-type ReplicationConfigurationForRegistry struct {
-	// An array of objects representing the replication rules for a replication configuration.
-	Rules []*ReplicationRule `json:"rules"`
-}
-
 // ReplicationConfigurationSpec defines the desired state of ReplicationConfiguration.
 //
-// An object representing the replication configuration for an ECR registry.
+// The replication configuration for a registry.
 type ReplicationConfigurationSpec struct {
 
-	// The replication configuration for a registry.
-	ReplicationConfiguration *ReplicationConfigurationForRegistry `json:"replicationConfiguration"`
-	// The Amazon Web Services account ID associated with the registry to configure
-	// replication for. If you do not specify a registry, the default registry is
-	// assumed.
+	// The registry ID associated with the request.
 	//
 	// Regex Pattern: `^[0-9]{12}$`
 	RegistryID *string `json:"registryID,omitempty"`
+	// An object representing the replication configuration for a registry.
+	// +kubebuilder:validation:Required
+	ReplicationConfiguration *ReplicationConfiguration_SDK `json:"replicationConfiguration"`
 }
 
 // ReplicationConfigurationStatus defines the observed state of ReplicationConfiguration
