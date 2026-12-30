@@ -15,7 +15,7 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.registryID
+    - jsonPath: .status.registryID
       name: REGISTRY-ID
       type: string
     - jsonPath: .status.conditions[?(@.type=="ACK.ResourceSynced")].status
@@ -50,52 +50,44 @@ spec:
 
               The replication configuration for a registry.
             properties:
-              registryID:
+              rules:
                 description: |-
-                  The registry ID associated with the request.
-
-                  Regex Pattern: `^[0-9]{12}$`
-                type: string
-              replicationConfiguration:
-                description: An object representing the replication configuration
-                  for a registry.
-                properties:
-                  rules:
-                    items:
-                      description: |-
-                        An array of objects representing the replication destinations and repository
-                        filters for a replication configuration.
-                      properties:
-                        destinations:
-                          items:
-                            description: An array of objects representing the destination
-                              for a replication rule.
-                            properties:
-                              region:
-                                type: string
-                              registryID:
-                                type: string
-                            type: object
-                          type: array
-                        repositoryFilters:
-                          items:
-                            description: |-
-                              The filter settings used with image replication. Specifying a repository
-                              filter to a replication rule provides a method for controlling which repositories
-                              in a private registry are replicated. If no filters are added, the contents
-                              of all repositories are replicated.
-                            properties:
-                              filter:
-                                type: string
-                              filterType:
-                                type: string
-                            type: object
-                          type: array
-                      type: object
-                    type: array
-                type: object
+                  An array of objects representing the replication destinations and repository
+                  filters for a replication configuration.
+                items:
+                  description: |-
+                    An array of objects representing the replication destinations and repository
+                    filters for a replication configuration.
+                  properties:
+                    destinations:
+                      items:
+                        description: An array of objects representing the destination
+                          for a replication rule.
+                        properties:
+                          region:
+                            type: string
+                          registryID:
+                            type: string
+                        type: object
+                      type: array
+                    repositoryFilters:
+                      items:
+                        description: |-
+                          The filter settings used with image replication. Specifying a repository
+                          filter to a replication rule provides a method for controlling which repositories
+                          in a private registry are replicated. If no filters are added, the contents
+                          of all repositories are replicated.
+                        properties:
+                          filter:
+                            type: string
+                          filterType:
+                            type: string
+                        type: object
+                      type: array
+                  type: object
+                type: array
             required:
-            - replicationConfiguration
+            - rules
             type: object
           status:
             description: ReplicationConfigurationStatus defines the observed state
@@ -176,6 +168,12 @@ spec:
                   - type
                   type: object
                 type: array
+              registryID:
+                description: |-
+                  The registry ID associated with the request.
+
+                  Regex Pattern: `^[0-9]{12}$`
+                type: string
             type: object
         type: object
     served: true

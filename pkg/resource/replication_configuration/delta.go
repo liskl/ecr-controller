@@ -42,22 +42,11 @@ func newResourceDelta(
 		return delta
 	}
 
-	if ackcompare.HasNilDifference(a.ko.Spec.RegistryID, b.ko.Spec.RegistryID) {
-		delta.Add("Spec.RegistryID", a.ko.Spec.RegistryID, b.ko.Spec.RegistryID)
-	} else if a.ko.Spec.RegistryID != nil && b.ko.Spec.RegistryID != nil {
-		if *a.ko.Spec.RegistryID != *b.ko.Spec.RegistryID {
-			delta.Add("Spec.RegistryID", a.ko.Spec.RegistryID, b.ko.Spec.RegistryID)
-		}
-	}
-	if ackcompare.HasNilDifference(a.ko.Spec.ReplicationConfiguration, b.ko.Spec.ReplicationConfiguration) {
-		delta.Add("Spec.ReplicationConfiguration", a.ko.Spec.ReplicationConfiguration, b.ko.Spec.ReplicationConfiguration)
-	} else if a.ko.Spec.ReplicationConfiguration != nil && b.ko.Spec.ReplicationConfiguration != nil {
-		if len(a.ko.Spec.ReplicationConfiguration.Rules) != len(b.ko.Spec.ReplicationConfiguration.Rules) {
-			delta.Add("Spec.ReplicationConfiguration.Rules", a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules)
-		} else if len(a.ko.Spec.ReplicationConfiguration.Rules) > 0 {
-			if !equality.Semantic.Equalities.DeepEqual(a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules) {
-				delta.Add("Spec.ReplicationConfiguration.Rules", a.ko.Spec.ReplicationConfiguration.Rules, b.ko.Spec.ReplicationConfiguration.Rules)
-			}
+	if len(a.ko.Spec.Rules) != len(b.ko.Spec.Rules) {
+		delta.Add("Spec.Rules", a.ko.Spec.Rules, b.ko.Spec.Rules)
+	} else if len(a.ko.Spec.Rules) > 0 {
+		if !equality.Semantic.Equalities.DeepEqual(a.ko.Spec.Rules, b.ko.Spec.Rules) {
+			delta.Add("Spec.Rules", a.ko.Spec.Rules, b.ko.Spec.Rules)
 		}
 	}
 

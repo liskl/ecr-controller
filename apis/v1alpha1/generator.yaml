@@ -10,7 +10,9 @@ operations:
     - Create
     - Update
     resource_name: ReplicationConfiguration
+    input_wrapper_field_path: ReplicationConfiguration
   DescribeRegistry:
+    output_wrapper_field_path: ReplicationConfiguration
     operation_type:
     - ReadOne
     resource_name: ReplicationConfiguration
@@ -98,8 +100,11 @@ resources:
     print:
       order_by: index
     fields:
+      Rules:
+        is_required: true
       RegistryID:
         is_primary_key: true
+        is_read_only: true
         from:
           operation: DescribeRegistry
           path: RegistryId
@@ -107,6 +112,12 @@ resources:
           name: REGISTRY-ID
           index: 0
     hooks:
+      sdk_create_pre_build_request:
+        template_path: hooks/replication_configuration/sdk_create_pre_build_request.go.tpl
+      sdk_create_post_set_output:
+        template_path: hooks/replication_configuration/sdk_create_post_set_output.go.tpl
+      sdk_read_one_pre_set_output:
+        template_path: hooks/replication_configuration/sdk_read_one_pre_set_output.go.tpl
       sdk_read_one_post_set_output:
         template_path: hooks/replication_configuration/sdk_read_one_post_set_output.go.tpl
     delete_operation:

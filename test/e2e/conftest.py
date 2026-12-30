@@ -11,6 +11,10 @@
 # express or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
+import fcntl
+import os
+import tempfile
+
 import boto3
 import pytest
 
@@ -50,3 +54,15 @@ def k8s_client():
 @pytest.fixture(scope="module")
 def ecr_client():
     return boto3.client("ecr")
+
+@pytest.fixture
+def exclusive_registry(ecr_client):
+    """Gives a test the registry's replication configuration, starting empty.
+
+    There is only one per account and region, and tests run in parallel
+    processes, so the ones that use it take turns.
+    """
+    with open(os.path.join(tempfile.gettempdir(), "ack-ecr-registry.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ecr_client.put_replication_configuration(replicationConfiguration={"rules": []})
+        yield

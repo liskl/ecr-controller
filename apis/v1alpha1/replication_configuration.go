@@ -25,13 +25,10 @@ import (
 // The replication configuration for a registry.
 type ReplicationConfigurationSpec struct {
 
-	// The registry ID associated with the request.
-	//
-	// Regex Pattern: `^[0-9]{12}$`
-	RegistryID *string `json:"registryID,omitempty"`
-	// An object representing the replication configuration for a registry.
+	// An array of objects representing the replication destinations and repository
+	// filters for a replication configuration.
 	// +kubebuilder:validation:Required
-	ReplicationConfiguration *ReplicationConfiguration_SDK `json:"replicationConfiguration"`
+	Rules []*ReplicationRule `json:"rules"`
 }
 
 // ReplicationConfigurationStatus defines the observed state of ReplicationConfiguration
@@ -47,12 +44,17 @@ type ReplicationConfigurationStatus struct {
 	// resource
 	// +kubebuilder:validation:Optional
 	Conditions []*ackv1alpha1.Condition `json:"conditions"`
+	// The registry ID associated with the request.
+	//
+	// Regex Pattern: `^[0-9]{12}$`
+	// +kubebuilder:validation:Optional
+	RegistryID *string `json:"registryID,omitempty"`
 }
 
 // ReplicationConfiguration is the Schema for the ReplicationConfigurations API
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:printcolumn:name="REGISTRY-ID",type=string,priority=0,JSONPath=`.spec.registryID`
+// +kubebuilder:printcolumn:name="REGISTRY-ID",type=string,priority=0,JSONPath=`.status.registryID`
 // +kubebuilder:printcolumn:name="Synced",type="string",priority=0,JSONPath=".status.conditions[?(@.type==\"ACK.ResourceSynced\")].status"
 type ReplicationConfiguration struct {
 	metav1.TypeMeta   `json:",inline"`

@@ -14,6 +14,7 @@
 """Integration tests for ECR Registry-level Replication Configuration.
 """
 
+import json
 import pytest
 import time
 import logging
@@ -24,6 +25,7 @@ from acktest.aws.identity import get_region, get_account_id
 from acktest.k8s import resource as k8s
 from e2e import service_marker, CRD_GROUP, CRD_VERSION, load_ecr_resource
 from e2e.replacement_values import REPLACEMENT_VALUES
+from kubernetes.client.exceptions import ApiException
 import os
 
 RESOURCE_PLURAL = "replicationconfigurations"
@@ -76,7 +78,75 @@ def get_default_destination_region(current_region: str) -> str:
     logging.info(f"Selected destination region: {destination}")
     return destination
 
+def replication_rule(prefix: str) -> dict:
+    """A rule, as written in the spec, that replicates within the account."""
+    return {
+        "destinations": [{
+            "region": get_default_destination_region(get_region()),
+            "registryID": get_account_id(),
+        }],
+        "repositoryFilters": [{"filter": prefix, "filterType": "PREFIX_MATCH"}],
+    }
+
+
+def active_prefixes(ecr_client) -> list:
+    """The filters of the rules in the registry, which identify who wrote them."""
+    rules = ecr_client.describe_registry()["replicationConfiguration"]["rules"]
+    return [f["filter"] for rule in rules for f in rule.get("repositoryFilters", [])]
+
+
+def wait_for_prefixes(ecr_client, expected: list, timeout: int = 60):
+    deadline = time.time() + timeout
+    while (actual := active_prefixes(ecr_client)) != expected:
+        assert time.time() < deadline, f"Expected rules for {expected}, registry has {actual}"
+        time.sleep(3)
+
+
+def wait_for_condition(ref, condition: str, status: str = "True"):
+    assert k8s.wait_on_condition(ref, condition, status, wait_periods=20, period_length=3), \
+        f"{ref.name} never reached {condition}={status}: {k8s.get_resource(ref)}"
+
+
+def delete_cr(ref):
+    _, deleted = k8s.delete_custom_resource(ref, wait_periods=6, period_length=5)
+    assert deleted, f"{ref.name} was not removed from Kubernetes"
+
+
+@pytest.fixture
+def make_cr():
+    """Creates ReplicationConfigurations, and removes the ones a test leaves behind."""
+    refs = []
+
+    def _make(name: str, rules: list, annotations: dict = None):
+        name = random_suffix_name(name, 32)
+        ref = k8s.CustomResourceReference(
+            CRD_GROUP, CRD_VERSION, RESOURCE_PLURAL, name, namespace="default",
+        )
+        k8s.create_custom_resource(ref, {
+            "apiVersion": f"{CRD_GROUP}/{CRD_VERSION}",
+            "kind": "ReplicationConfiguration",
+            "metadata": {"name": name, "annotations": annotations or {}},
+            "spec": {} if rules is None else {"rules": rules},
+        })
+        refs.append(ref)
+        assert k8s.wait_resource_consumed_by_controller(ref) is not None
+        return ref
+
+    yield _make
+    for ref in refs:
+        if k8s.get_resource_exists(ref):
+            k8s.delete_custom_resource(ref, wait_periods=6, period_length=5)
+
+
+def adoption_annotations(registry_id: str) -> dict:
+    return {
+        "services.k8s.aws/adoption-policy": "adopt",
+        "services.k8s.aws/adoption-fields": json.dumps({"registryID": registry_id}),
+    }
+
+
 @service_marker
+@pytest.mark.usefixtures("exclusive_registry")
 class TestReplicationConfiguration:
 
     def clear_registry_replication_configuration(self, ecr_client):
@@ -153,20 +223,6 @@ class TestReplicationConfiguration:
         logging.info(f"Successfully created replication resource: {resource_name}")
 
         return resource_ref
-
-    def setup_method(self, method):
-        """Setup before each test method."""
-        import boto3
-        ecr_client = boto3.client("ecr")
-
-        # Only clear AWS state at the beginning of the dependency chain
-        if method.__name__ == 'test_a_create_replication_configuration':
-            logging.info("Clearing AWS state at start of dependency chain")
-            self.clear_registry_replication_configuration(ecr_client)
-            time.sleep(5)
-
-        # Add wait time between tests to avoid race conditions
-        time.sleep(5)
 
     def get_registry_replication_configuration(self, ecr_client) -> Optional[dict]:
         """Get the current replication configuration for the registry."""
@@ -266,18 +322,16 @@ class TestReplicationConfiguration:
         # Update replication configuration using patch
         updates = {
             "spec": {
-                "replicationConfiguration": {
-                    "rules": [{
-                        "destinations": [{
-                            "region": updated_region,
-                            "registryID": registry_id
-                        }],
-                        "repositoryFilters": [{
-                            "filter": repository_prefix,
-                            "filterType": "PREFIX_MATCH"
-                        }]
+                "rules": [{
+                    "destinations": [{
+                        "region": updated_region,
+                        "registryID": registry_id
+                    }],
+                    "repositoryFilters": [{
+                        "filter": repository_prefix,
+                        "filterType": "PREFIX_MATCH"
                     }]
-                }
+                }]
             }
         }
         k8s.patch_custom_resource(resource_ref, updates)
@@ -337,27 +391,24 @@ class TestReplicationConfiguration:
             "kind": "ReplicationConfiguration",
             "metadata": {"name": multi_resource_name},
             "spec": {
-                "registryID": registry_id,
-                "replicationConfiguration": {
-                    "rules": [
-                        {
-                            "destinations": [
-                                {"region": destination_region1, "registryID": registry_id}
-                            ],
-                            "repositoryFilters": [
-                                {"filter": "prod-", "filterType": "PREFIX_MATCH"}
-                            ]
-                        },
-                        {
-                            "destinations": [
-                                {"region": destination_region2, "registryID": registry_id}
-                            ],
-                            "repositoryFilters": [
-                                {"filter": "test-", "filterType": "PREFIX_MATCH"}
-                            ]
-                        }
-                    ]
-                }
+                "rules": [
+                    {
+                        "destinations": [
+                            {"region": destination_region1, "registryID": registry_id}
+                        ],
+                        "repositoryFilters": [
+                            {"filter": "prod-", "filterType": "PREFIX_MATCH"}
+                        ]
+                    },
+                    {
+                        "destinations": [
+                            {"region": destination_region2, "registryID": registry_id}
+                        ],
+                        "repositoryFilters": [
+                            {"filter": "test-", "filterType": "PREFIX_MATCH"}
+                        ]
+                    }
+                ]
             }
         }
 
@@ -411,3 +462,79 @@ class TestReplicationConfiguration:
 
         logging.info("✓ COMPLETE LIFECYCLE test finished successfully")
 
+    @pytest.mark.parametrize("adopt", [False, True], ids=["plain", "adopting"])
+    def test_second_resource_is_rejected(self, ecr_client, make_cr, adopt):
+        first = make_cr("replication-first", [replication_rule("first-")])
+        wait_for_condition(first, "ACK.ResourceSynced")
+        assert k8s.get_resource(first)["status"]["registryID"] == get_account_id()
+
+        annotations = adoption_annotations(get_account_id()) if adopt else None
+        second = make_cr("replication-second", [replication_rule("second-")], annotations)
+        wait_for_condition(second, "ACK.Terminal")
+        assert "registryID" not in k8s.get_resource(second)["status"]
+        assert active_prefixes(ecr_client) == ["first-"]
+
+        delete_cr(second)
+        assert active_prefixes(ecr_client) == ["first-"]
+
+        delete_cr(first)
+        assert active_prefixes(ecr_client) == []
+
+    def test_owner_without_rules_still_blocks_a_second_resource(self, ecr_client, make_cr):
+        first = make_cr("replication-first", [replication_rule("first-")])
+        wait_for_condition(first, "ACK.ResourceSynced")
+        k8s.patch_custom_resource(first, {"spec": {"rules": []}})
+        wait_for_prefixes(ecr_client, [])
+
+        second = make_cr("replication-second", [replication_rule("second-")])
+        wait_for_condition(second, "ACK.Terminal")
+        assert active_prefixes(ecr_client) == []
+
+    def test_resource_that_never_applied_leaves_others_alone(self, ecr_client, make_cr):
+        invalid_rule = replication_rule("broken-")
+        del invalid_rule["destinations"][0]["registryID"]
+        broken = make_cr("replication-broken", [invalid_rule])
+        wait_for_condition(broken, "ACK.Recoverable")
+
+        valid = make_cr("replication-valid", [replication_rule("valid-")])
+        wait_for_condition(valid, "ACK.ResourceSynced")
+
+        # Repairing the resource must not let it take the registry over either.
+        k8s.patch_custom_resource(broken, {"spec": {"rules": [replication_rule("broken-")]}})
+        wait_for_condition(broken, "ACK.Terminal")
+        assert active_prefixes(ecr_client) == ["valid-"]
+
+        delete_cr(broken)
+        assert active_prefixes(ecr_client) == ["valid-"]
+
+    def test_adopted_resource_restores_emptied_rules(self, ecr_client, make_cr):
+        rule = replication_rule("existing-")
+        ecr_client.put_replication_configuration(replicationConfiguration={"rules": [{
+            "destinations": [{
+                "region": rule["destinations"][0]["region"],
+                "registryId": get_account_id(),
+            }],
+            "repositoryFilters": rule["repositoryFilters"],
+        }]})
+
+        adopted = make_cr("replication-adopted", [], adoption_annotations(get_account_id()))
+        wait_for_condition(adopted, "ACK.ResourceSynced")
+        cr = k8s.get_resource(adopted)
+        assert cr["spec"]["rules"] == [rule]
+        assert cr["status"]["registryID"] == get_account_id()
+
+        ecr_client.put_replication_configuration(replicationConfiguration={"rules": []})
+        k8s.patch_custom_resource(adopted, {"spec": {"rules": [replication_rule("edited-")]}})
+        wait_for_prefixes(ecr_client, ["edited-"])
+
+        delete_cr(adopted)
+        assert active_prefixes(ecr_client) == []
+
+    def test_adopting_another_accounts_registry_is_rejected(self, make_cr):
+        ref = make_cr("replication-foreign", [], adoption_annotations("000000000000"))
+        wait_for_condition(ref, "ACK.Terminal")
+
+    def test_rules_are_required(self, make_cr):
+        with pytest.raises(ApiException) as err:
+            make_cr("replication-no-rules", None)
+        assert err.value.status == 422

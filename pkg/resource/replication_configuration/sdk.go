@@ -89,53 +89,56 @@ func (rm *resourceManager) sdkFind(
 	// Merge in the information we read from the API call above to the copy of
 	// the original Kubernetes object we passed to the function
 	ko := r.ko.DeepCopy()
+	if resp.ReplicationConfiguration == nil {
+		resp.ReplicationConfiguration = &svcsdktypes.ReplicationConfiguration{}
+	}
 
-	if resp.ReplicationConfiguration != nil {
-		f1 := &svcapitypes.ReplicationConfiguration_SDK{}
-		if resp.ReplicationConfiguration.Rules != nil {
-			f1f0 := []*svcapitypes.ReplicationRule{}
-			for _, f1f0iter := range resp.ReplicationConfiguration.Rules {
-				f1f0elem := &svcapitypes.ReplicationRule{}
-				if f1f0iter.Destinations != nil {
-					f1f0elemf0 := []*svcapitypes.ReplicationDestination{}
-					for _, f1f0elemf0iter := range f1f0iter.Destinations {
-						f1f0elemf0elem := &svcapitypes.ReplicationDestination{}
-						if f1f0elemf0iter.Region != nil {
-							f1f0elemf0elem.Region = f1f0elemf0iter.Region
-						}
-						if f1f0elemf0iter.RegistryId != nil {
-							f1f0elemf0elem.RegistryID = f1f0elemf0iter.RegistryId
-						}
-						f1f0elemf0 = append(f1f0elemf0, f1f0elemf0elem)
+	if resp.ReplicationConfiguration.Rules != nil {
+		f0 := []*svcapitypes.ReplicationRule{}
+		for _, f0iter := range resp.ReplicationConfiguration.Rules {
+			f0elem := &svcapitypes.ReplicationRule{}
+			if f0iter.Destinations != nil {
+				f0elemf0 := []*svcapitypes.ReplicationDestination{}
+				for _, f0elemf0iter := range f0iter.Destinations {
+					f0elemf0elem := &svcapitypes.ReplicationDestination{}
+					if f0elemf0iter.Region != nil {
+						f0elemf0elem.Region = f0elemf0iter.Region
 					}
-					f1f0elem.Destinations = f1f0elemf0
-				}
-				if f1f0iter.RepositoryFilters != nil {
-					f1f0elemf1 := []*svcapitypes.RepositoryFilter{}
-					for _, f1f0elemf1iter := range f1f0iter.RepositoryFilters {
-						f1f0elemf1elem := &svcapitypes.RepositoryFilter{}
-						if f1f0elemf1iter.Filter != nil {
-							f1f0elemf1elem.Filter = f1f0elemf1iter.Filter
-						}
-						if f1f0elemf1iter.FilterType != "" {
-							f1f0elemf1elem.FilterType = aws.String(string(f1f0elemf1iter.FilterType))
-						}
-						f1f0elemf1 = append(f1f0elemf1, f1f0elemf1elem)
+					if f0elemf0iter.RegistryId != nil {
+						f0elemf0elem.RegistryID = f0elemf0iter.RegistryId
 					}
-					f1f0elem.RepositoryFilters = f1f0elemf1
+					f0elemf0 = append(f0elemf0, f0elemf0elem)
 				}
-				f1f0 = append(f1f0, f1f0elem)
+				f0elem.Destinations = f0elemf0
 			}
-			f1.Rules = f1f0
+			if f0iter.RepositoryFilters != nil {
+				f0elemf1 := []*svcapitypes.RepositoryFilter{}
+				for _, f0elemf1iter := range f0iter.RepositoryFilters {
+					f0elemf1elem := &svcapitypes.RepositoryFilter{}
+					if f0elemf1iter.Filter != nil {
+						f0elemf1elem.Filter = f0elemf1iter.Filter
+					}
+					if f0elemf1iter.FilterType != "" {
+						f0elemf1elem.FilterType = aws.String(string(f0elemf1iter.FilterType))
+					}
+					f0elemf1 = append(f0elemf1, f0elemf1elem)
+				}
+				f0elem.RepositoryFilters = f0elemf1
+			}
+			f0 = append(f0, f0elem)
 		}
-		ko.Spec.ReplicationConfiguration = f1
+		ko.Spec.Rules = f0
 	} else {
-		ko.Spec.ReplicationConfiguration = nil
+		ko.Spec.Rules = nil
 	}
 
 	rm.setStatusDefaults(ko)
-	if replicationConfigurationAbsent(r, resp.ReplicationConfiguration) {
-		return nil, ackerr.NotFound
+	if rejected, err := rm.checkRegistry(ctx, r, resp); err != nil {
+		return rejected, err
+	}
+	ko.Status.RegistryID = nil
+	if rm.tracksRegistry(r) {
+		ko.Status.RegistryID = resp.RegistryId
 	}
 
 	return &resource{ko}, nil
@@ -172,6 +175,10 @@ func (rm *resourceManager) sdkCreate(
 	defer func() {
 		exit(err)
 	}()
+	// Status.RegistryID records that this resource's rules reached the registry.
+	// Adoption annotations can set it too, so clear it until the call succeeds.
+	desired.ko.Status.RegistryID = nil
+
 	input, err := rm.newCreateRequestPayload(ctx, desired)
 	if err != nil {
 		return nil, err
@@ -202,6 +209,8 @@ func (rm *resourceManager) sdkCreate(
 			}
 		}
 	}()
+	ko.Status.RegistryID = aws.String(string(rm.awsAccountID))
+
 	return &resource{ko}, nil
 }
 
@@ -213,46 +222,44 @@ func (rm *resourceManager) newCreateRequestPayload(
 ) (*svcsdk.PutReplicationConfigurationInput, error) {
 	res := &svcsdk.PutReplicationConfigurationInput{}
 
-	if r.ko.Spec.ReplicationConfiguration != nil {
-		f0 := &svcsdktypes.ReplicationConfiguration{}
-		if r.ko.Spec.ReplicationConfiguration.Rules != nil {
-			f0f0 := []svcsdktypes.ReplicationRule{}
-			for _, f0f0iter := range r.ko.Spec.ReplicationConfiguration.Rules {
-				f0f0elem := &svcsdktypes.ReplicationRule{}
-				if f0f0iter.Destinations != nil {
-					f0f0elemf0 := []svcsdktypes.ReplicationDestination{}
-					for _, f0f0elemf0iter := range f0f0iter.Destinations {
-						f0f0elemf0elem := &svcsdktypes.ReplicationDestination{}
-						if f0f0elemf0iter.Region != nil {
-							f0f0elemf0elem.Region = f0f0elemf0iter.Region
-						}
-						if f0f0elemf0iter.RegistryID != nil {
-							f0f0elemf0elem.RegistryId = f0f0elemf0iter.RegistryID
-						}
-						f0f0elemf0 = append(f0f0elemf0, *f0f0elemf0elem)
+	fw := &svcsdktypes.ReplicationConfiguration{}
+	if r.ko.Spec.Rules != nil {
+		f0 := []svcsdktypes.ReplicationRule{}
+		for _, f0iter := range r.ko.Spec.Rules {
+			f0elem := &svcsdktypes.ReplicationRule{}
+			if f0iter.Destinations != nil {
+				f0elemf0 := []svcsdktypes.ReplicationDestination{}
+				for _, f0elemf0iter := range f0iter.Destinations {
+					f0elemf0elem := &svcsdktypes.ReplicationDestination{}
+					if f0elemf0iter.Region != nil {
+						f0elemf0elem.Region = f0elemf0iter.Region
 					}
-					f0f0elem.Destinations = f0f0elemf0
-				}
-				if f0f0iter.RepositoryFilters != nil {
-					f0f0elemf1 := []svcsdktypes.RepositoryFilter{}
-					for _, f0f0elemf1iter := range f0f0iter.RepositoryFilters {
-						f0f0elemf1elem := &svcsdktypes.RepositoryFilter{}
-						if f0f0elemf1iter.Filter != nil {
-							f0f0elemf1elem.Filter = f0f0elemf1iter.Filter
-						}
-						if f0f0elemf1iter.FilterType != nil {
-							f0f0elemf1elem.FilterType = svcsdktypes.RepositoryFilterType(*f0f0elemf1iter.FilterType)
-						}
-						f0f0elemf1 = append(f0f0elemf1, *f0f0elemf1elem)
+					if f0elemf0iter.RegistryID != nil {
+						f0elemf0elem.RegistryId = f0elemf0iter.RegistryID
 					}
-					f0f0elem.RepositoryFilters = f0f0elemf1
+					f0elemf0 = append(f0elemf0, *f0elemf0elem)
 				}
-				f0f0 = append(f0f0, *f0f0elem)
+				f0elem.Destinations = f0elemf0
 			}
-			f0.Rules = f0f0
+			if f0iter.RepositoryFilters != nil {
+				f0elemf1 := []svcsdktypes.RepositoryFilter{}
+				for _, f0elemf1iter := range f0iter.RepositoryFilters {
+					f0elemf1elem := &svcsdktypes.RepositoryFilter{}
+					if f0elemf1iter.Filter != nil {
+						f0elemf1elem.Filter = f0elemf1iter.Filter
+					}
+					if f0elemf1iter.FilterType != nil {
+						f0elemf1elem.FilterType = svcsdktypes.RepositoryFilterType(*f0elemf1iter.FilterType)
+					}
+					f0elemf1 = append(f0elemf1, *f0elemf1elem)
+				}
+				f0elem.RepositoryFilters = f0elemf1
+			}
+			f0 = append(f0, *f0elem)
 		}
-		res.ReplicationConfiguration = f0
+		fw.Rules = f0
 	}
+	res.ReplicationConfiguration = fw
 
 	return res, nil
 }
@@ -299,46 +306,44 @@ func (rm *resourceManager) newUpdateRequestPayload(
 ) (*svcsdk.PutReplicationConfigurationInput, error) {
 	res := &svcsdk.PutReplicationConfigurationInput{}
 
-	if r.ko.Spec.ReplicationConfiguration != nil {
-		f0 := &svcsdktypes.ReplicationConfiguration{}
-		if r.ko.Spec.ReplicationConfiguration.Rules != nil {
-			f0f0 := []svcsdktypes.ReplicationRule{}
-			for _, f0f0iter := range r.ko.Spec.ReplicationConfiguration.Rules {
-				f0f0elem := &svcsdktypes.ReplicationRule{}
-				if f0f0iter.Destinations != nil {
-					f0f0elemf0 := []svcsdktypes.ReplicationDestination{}
-					for _, f0f0elemf0iter := range f0f0iter.Destinations {
-						f0f0elemf0elem := &svcsdktypes.ReplicationDestination{}
-						if f0f0elemf0iter.Region != nil {
-							f0f0elemf0elem.Region = f0f0elemf0iter.Region
-						}
-						if f0f0elemf0iter.RegistryID != nil {
-							f0f0elemf0elem.RegistryId = f0f0elemf0iter.RegistryID
-						}
-						f0f0elemf0 = append(f0f0elemf0, *f0f0elemf0elem)
+	fw := &svcsdktypes.ReplicationConfiguration{}
+	if r.ko.Spec.Rules != nil {
+		f0 := []svcsdktypes.ReplicationRule{}
+		for _, f0iter := range r.ko.Spec.Rules {
+			f0elem := &svcsdktypes.ReplicationRule{}
+			if f0iter.Destinations != nil {
+				f0elemf0 := []svcsdktypes.ReplicationDestination{}
+				for _, f0elemf0iter := range f0iter.Destinations {
+					f0elemf0elem := &svcsdktypes.ReplicationDestination{}
+					if f0elemf0iter.Region != nil {
+						f0elemf0elem.Region = f0elemf0iter.Region
 					}
-					f0f0elem.Destinations = f0f0elemf0
-				}
-				if f0f0iter.RepositoryFilters != nil {
-					f0f0elemf1 := []svcsdktypes.RepositoryFilter{}
-					for _, f0f0elemf1iter := range f0f0iter.RepositoryFilters {
-						f0f0elemf1elem := &svcsdktypes.RepositoryFilter{}
-						if f0f0elemf1iter.Filter != nil {
-							f0f0elemf1elem.Filter = f0f0elemf1iter.Filter
-						}
-						if f0f0elemf1iter.FilterType != nil {
-							f0f0elemf1elem.FilterType = svcsdktypes.RepositoryFilterType(*f0f0elemf1iter.FilterType)
-						}
-						f0f0elemf1 = append(f0f0elemf1, *f0f0elemf1elem)
+					if f0elemf0iter.RegistryID != nil {
+						f0elemf0elem.RegistryId = f0elemf0iter.RegistryID
 					}
-					f0f0elem.RepositoryFilters = f0f0elemf1
+					f0elemf0 = append(f0elemf0, *f0elemf0elem)
 				}
-				f0f0 = append(f0f0, *f0f0elem)
+				f0elem.Destinations = f0elemf0
 			}
-			f0.Rules = f0f0
+			if f0iter.RepositoryFilters != nil {
+				f0elemf1 := []svcsdktypes.RepositoryFilter{}
+				for _, f0elemf1iter := range f0iter.RepositoryFilters {
+					f0elemf1elem := &svcsdktypes.RepositoryFilter{}
+					if f0elemf1iter.Filter != nil {
+						f0elemf1elem.Filter = f0elemf1iter.Filter
+					}
+					if f0elemf1iter.FilterType != nil {
+						f0elemf1elem.FilterType = svcsdktypes.RepositoryFilterType(*f0elemf1iter.FilterType)
+					}
+					f0elemf1 = append(f0elemf1, *f0elemf1elem)
+				}
+				f0elem.RepositoryFilters = f0elemf1
+			}
+			f0 = append(f0, *f0elem)
 		}
-		res.ReplicationConfiguration = f0
+		fw.Rules = f0
 	}
+	res.ReplicationConfiguration = fw
 
 	return res, nil
 }

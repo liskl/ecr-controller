@@ -22,11 +22,13 @@ import logging
 import boto3
 import os
 
+from acktest.aws.identity import get_account_id, get_region
 from acktest.resources import random_suffix_name
 from acktest.k8s import resource as k8s
 from e2e import service_marker, CRD_GROUP, CRD_VERSION, load_ecr_resource
 from e2e.replacement_values import REPLACEMENT_VALUES
 from e2e.fixtures import create_config_map
+from kubernetes.client.exceptions import ApiException
 
 RESOURCE_PLURAL = "repositories"
 
@@ -39,16 +41,44 @@ ACK_SYSTEM_NAMESPACE = "ack-system"
 TESTING_ACCOUNT = "637423602339"
 TESTTING_ASSUME_ROLE = "arn:aws:iam::637423602339:role/ack-carm-role-DO-NOT-DELETE"
 
+def carm_ecr_client():
+    return boto3.client(
+        "ecr",
+        aws_access_key_id=os.environ["CARM_AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["CARM_AWS_SECRET_ACCESS_KEY"],
+        aws_session_token=os.environ["CARM_AWS_SESSION_TOKEN"],
+    )
+
+@pytest.fixture
+def carm_namespace():
+    """A namespace whose resources belong to TESTING_ACCOUNT.
+
+    Tests run in parallel processes, so another one may have created it already.
+    """
+    for create in (
+        lambda: create_config_map(
+            ACK_SYSTEM_NAMESPACE,
+            "ack-role-account-map",
+            {TESTING_ACCOUNT: TESTTING_ASSUME_ROLE},
+        ),
+        lambda: k8s.create_k8s_namespace(
+            TESTING_NAMESPACE,
+            annotations={"services.k8s.aws/owner-account-id": TESTING_ACCOUNT},
+        ),
+    ):
+        try:
+            create()
+        except ApiException as e:
+            if e.status != 409:
+                raise
+    time.sleep(CREATE_WAIT_AFTER_SECONDS)
+    return TESTING_NAMESPACE
+
 @service_marker
 @pytest.mark.canary
 class TestCARM:
     def get_repository(self, repository_name: str) -> dict:
-        ecr_client = boto3.client(
-            "ecr",
-            aws_access_key_id=os.environ["CARM_AWS_ACCESS_KEY_ID"],
-            aws_secret_access_key=os.environ["CARM_AWS_SECRET_ACCESS_KEY"],
-            aws_session_token=os.environ["CARM_AWS_SESSION_TOKEN"],
-        )
+        ecr_client = carm_ecr_client()
         try:
             resp = ecr_client.describe_repositories(
                 repositoryNames=[repository_name]
@@ -67,23 +97,7 @@ class TestCARM:
     def repository_exists(self, repository_name: str) -> bool:
         return self.get_repository(repository_name) is not None
 
-    def test_basic_repository(self):
-        create_config_map(
-            ACK_SYSTEM_NAMESPACE,
-            "ack-role-account-map",
-            {
-                TESTING_ACCOUNT: TESTTING_ASSUME_ROLE,
-            },
-        )
-        k8s.create_k8s_namespace(
-            TESTING_NAMESPACE,
-            annotations={
-                "services.k8s.aws/owner-account-id": TESTING_ACCOUNT,
-            }
-        )
-
-        time.sleep(CREATE_WAIT_AFTER_SECONDS)
-
+    def test_basic_repository(self, carm_namespace):
         resource_name = random_suffix_name("ecr-carm-repository", 24)
 
         replacements = REPLACEMENT_VALUES.copy()
@@ -123,3 +137,57 @@ class TestCARM:
         # Check ECR repository doesn't exists
         exists = self.repository_exists(resource_name)
         assert not exists
+
+    def test_replication_configuration_per_account(
+        self, ecr_client, carm_namespace, exclusive_registry
+    ):
+        """One ReplicationConfiguration is allowed per registry, not per cluster."""
+        def rules(client):
+            return client.describe_registry()["replicationConfiguration"]["rules"]
+
+        carm_client = carm_ecr_client()
+        if rules(carm_client):
+            pytest.skip(f"account {TESTING_ACCOUNT} already has replication rules")
+
+        destination = "us-east-2" if get_region() != "us-east-2" else "us-west-2"
+        clients = {"default": ecr_client, carm_namespace: carm_client}
+        accounts = {"default": get_account_id(), carm_namespace: TESTING_ACCOUNT}
+        refs = {}
+        try:
+            for namespace, account in accounts.items():
+                name = random_suffix_name("ecr-replication", 24)
+                refs[namespace] = k8s.CustomResourceReference(
+                    CRD_GROUP, CRD_VERSION, "replicationconfigurations",
+                    name, namespace=namespace,
+                )
+                k8s.create_custom_resource(refs[namespace], {
+                    "apiVersion": f"{CRD_GROUP}/{CRD_VERSION}",
+                    "kind": "ReplicationConfiguration",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "spec": {"rules": [{
+                        "destinations": [{"region": destination, "registryID": account}],
+                        "repositoryFilters": [
+                            {"filter": "ack-carm-test-", "filterType": "PREFIX_MATCH"},
+                        ],
+                    }]},
+                })
+                k8s.wait_resource_consumed_by_controller(refs[namespace])
+                assert k8s.wait_on_condition(
+                    refs[namespace], "ACK.ResourceSynced", "True",
+                    wait_periods=20, period_length=3,
+                ), k8s.get_resource(refs[namespace])
+                assert k8s.get_resource(refs[namespace])["status"]["registryID"] == account
+                assert len(rules(clients[namespace])) == 1
+
+            _, deleted = k8s.delete_custom_resource(refs["default"], 6, 5)
+            assert deleted
+            assert rules(ecr_client) == []
+            assert len(rules(carm_client)) == 1
+
+            _, deleted = k8s.delete_custom_resource(refs[carm_namespace], 6, 5)
+            assert deleted
+            assert rules(carm_client) == []
+        finally:
+            for ref in refs.values():
+                if k8s.get_resource_exists(ref):
+                    k8s.delete_custom_resource(ref, 6, 5)

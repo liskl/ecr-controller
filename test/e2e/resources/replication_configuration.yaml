@@ -3,12 +3,10 @@ kind: ReplicationConfiguration
 metadata:
   name: $REPLICATION_CONFIG_NAME
 spec:
-  registryID: '$REGISTRY_ID'
-  replicationConfiguration:
-    rules:
-    - destinations:
-      - region: $DESTINATION_REGION
-        registryID: '$REGISTRY_ID'
-      repositoryFilters:
-      - filter: $REPOSITORY_PREFIX
-        filterType: PREFIX_MATCH
+  rules:
+  - destinations:
+    - region: $DESTINATION_REGION
+      registryID: '$REGISTRY_ID'
+    repositoryFilters:
+    - filter: $REPOSITORY_PREFIX
+      filterType: PREFIX_MATCH
