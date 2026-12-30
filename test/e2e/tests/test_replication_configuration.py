@@ -30,6 +30,8 @@ import os
 
 RESOURCE_PLURAL = "replicationconfigurations"
 
+TAKEOVER = {"services.k8s.aws/adoption-policy": "adopt-or-create"}
+
 CREATE_WAIT_AFTER_SECONDS = 30
 UPDATE_WAIT_AFTER_SECONDS = 30
 DELETE_WAIT_AFTER_SECONDS = 30
@@ -103,7 +105,7 @@ def wait_for_prefixes(ecr_client, expected: list, timeout: int = 60):
 
 
 def wait_for_condition(ref, condition: str, status: str = "True"):
-    assert k8s.wait_on_condition(ref, condition, status, wait_periods=20, period_length=3), \
+    assert k8s.wait_on_condition(ref, condition, status, wait_periods=30, period_length=3), \
         f"{ref.name} never reached {condition}={status}: {k8s.get_resource(ref)}"
 
 
@@ -470,7 +472,7 @@ class TestReplicationConfiguration:
 
         annotations = adoption_annotations(get_account_id()) if adopt else None
         second = make_cr("replication-second", [replication_rule("second-")], annotations)
-        wait_for_condition(second, "ACK.Terminal")
+        wait_for_condition(second, "ACK.ResourceSynced", "False")
         assert "registryID" not in k8s.get_resource(second)["status"]
         assert active_prefixes(ecr_client) == ["first-"]
 
@@ -487,7 +489,57 @@ class TestReplicationConfiguration:
         wait_for_prefixes(ecr_client, [])
 
         second = make_cr("replication-second", [replication_rule("second-")])
-        wait_for_condition(second, "ACK.Terminal")
+        wait_for_condition(second, "ACK.ResourceSynced", "False")
+        assert active_prefixes(ecr_client) == []
+
+    def test_takeover_is_opt_in_and_in_order(self, ecr_client, make_cr):
+        owner = make_cr("replication-owner", [replication_rule("owner-")])
+        wait_for_condition(owner, "ACK.ResourceSynced")
+        forgotten = make_cr("replication-forgotten", [replication_rule("forgotten-")])
+        second, third = [
+            make_cr(f"replication-{n}", [replication_rule(f"{n}-")], TAKEOVER)
+            for n in ("second", "third")
+        ]
+
+        def assert_owner(ref, prefix, rejected):
+            wait_for_condition(ref, "ACK.ResourceSynced")
+            for other in rejected:
+                wait_for_condition(other, "ACK.ResourceSynced", "False")
+            assert active_prefixes(ecr_client) == [prefix]
+
+        assert_owner(owner, "owner-", [forgotten, second, third])
+        delete_cr(owner)
+        assert_owner(second, "second-", [forgotten, third])
+        delete_cr(second)
+        assert_owner(third, "third-", [forgotten])
+
+        # Nobody else asked for the registry, so replication is off now, for
+        # longer than it takes the remaining resource to check again.
+        delete_cr(third)
+        time.sleep(40)
+        assert active_prefixes(ecr_client) == []
+        assert k8s.get_resource_condition(forgotten, "ACK.ResourceSynced")["status"] == "False"
+
+        k8s.patch_custom_resource(forgotten, {"metadata": {"annotations": TAKEOVER}})
+        assert_owner(forgotten, "forgotten-", [])
+
+    def test_rename_without_interruption(self, ecr_client, make_cr):
+        old = make_cr(
+            "replication-old", [replication_rule("same-")],
+            {"services.k8s.aws/deletion-policy": "retain"},
+        )
+        wait_for_condition(old, "ACK.ResourceSynced")
+        new = make_cr("replication-new", [replication_rule("same-")], TAKEOVER)
+        wait_for_condition(new, "ACK.ResourceSynced", "False")
+
+        delete_cr(old)
+        deadline = time.time() + 90
+        while k8s.get_resource_condition(new, "ACK.ResourceSynced")["status"] != "True":
+            assert active_prefixes(ecr_client) == ["same-"]
+            assert time.time() < deadline, k8s.get_resource(new)
+            time.sleep(2)
+
+        delete_cr(new)
         assert active_prefixes(ecr_client) == []
 
     def test_resource_that_never_applied_leaves_others_alone(self, ecr_client, make_cr):
@@ -501,7 +553,7 @@ class TestReplicationConfiguration:
 
         # Repairing the resource must not let it take the registry over either.
         k8s.patch_custom_resource(broken, {"spec": {"rules": [replication_rule("broken-")]}})
-        wait_for_condition(broken, "ACK.Terminal")
+        wait_for_condition(broken, "ACK.ResourceSynced", "False")
         assert active_prefixes(ecr_client) == ["valid-"]
 
         delete_cr(broken)
