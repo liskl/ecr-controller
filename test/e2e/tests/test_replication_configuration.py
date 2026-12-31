@@ -31,6 +31,8 @@ import os
 RESOURCE_PLURAL = "replicationconfigurations"
 
 TAKEOVER = {"services.k8s.aws/adoption-policy": "adopt-or-create"}
+RETAIN = {"services.k8s.aws/deletion-policy": "retain"}
+READ_ONLY = {"services.k8s.aws/read-only": "true"}
 
 CREATE_WAIT_AFTER_SECONDS = 30
 UPDATE_WAIT_AFTER_SECONDS = 30
@@ -97,7 +99,7 @@ def active_prefixes(ecr_client) -> list:
     return [f["filter"] for rule in rules for f in rule.get("repositoryFilters", [])]
 
 
-def wait_for_prefixes(ecr_client, expected: list, timeout: int = 60):
+def wait_for_prefixes(ecr_client, expected: list, timeout: int = 90):
     deadline = time.time() + timeout
     while (actual := active_prefixes(ecr_client)) != expected:
         assert time.time() < deadline, f"Expected rules for {expected}, registry has {actual}"
@@ -107,6 +109,30 @@ def wait_for_prefixes(ecr_client, expected: list, timeout: int = 60):
 def wait_for_condition(ref, condition: str, status: str = "True"):
     assert k8s.wait_on_condition(ref, condition, status, wait_periods=30, period_length=3), \
         f"{ref.name} never reached {condition}={status}: {k8s.get_resource(ref)}"
+
+
+def wait_for_rejection(ref, reason: str, timeout: int = 90):
+    """Waits until the resource has looked at the registry and says why it can't have it."""
+    deadline = time.time() + timeout
+    while True:
+        synced = k8s.get_resource_condition(ref, "ACK.ResourceSynced") or {}
+        if synced.get("status") == "False" and reason in synced.get("message", ""):
+            return
+        assert time.time() < deadline, \
+            f"{ref.name} was never rejected with '{reason}': {k8s.get_resource(ref)}"
+        time.sleep(3)
+
+
+def put_rule(ecr_client, prefix: str) -> dict:
+    """Writes a rule without the controller, and returns it as written in a spec."""
+    rule = replication_rule(prefix)
+    ecr_client.put_replication_configuration(replicationConfiguration={"rules": [{
+        "destinations": [
+            {"region": d["region"], "registryId": d["registryID"]} for d in rule["destinations"]
+        ],
+        "repositoryFilters": rule["repositoryFilters"],
+    }]})
+    return rule
 
 
 def delete_cr(ref):
@@ -138,6 +164,32 @@ def make_cr():
     for ref in refs:
         if k8s.get_resource_exists(ref):
             k8s.delete_custom_resource(ref, wait_periods=6, period_length=5)
+
+
+@pytest.fixture
+def broken_cr(make_cr):
+    """A resource that has its finalizer, but whose create fails before it gets to AWS."""
+    rule = replication_rule("broken-")
+    del rule["destinations"][0]["registryID"]
+    ref = make_cr("replication-broken", [rule])
+    wait_for_condition(ref, "ACK.Recoverable")
+    assert k8s.get_resource(ref)["metadata"]["finalizers"]
+    return ref
+
+
+def recreate_from_export(ref, exported: dict):
+    """Creates a deleted resource again from its YAML, like kubectl does.
+
+    That keeps the finalizer and the annotations, and drops the status.
+    """
+    assert exported["metadata"]["finalizers"]
+    del exported["metadata"]["resourceVersion"]
+    k8s.create_custom_resource(ref, exported)
+
+
+def wait_for_ownership(ref):
+    wait_for_condition(ref, "ACK.ResourceSynced")
+    assert k8s.get_resource(ref)["status"]["registryID"] == get_account_id()
 
 
 def adoption_annotations(registry_id: str) -> dict:
@@ -492,42 +544,118 @@ class TestReplicationConfiguration:
         wait_for_condition(second, "ACK.ResourceSynced", "False")
         assert active_prefixes(ecr_client) == []
 
-    def test_takeover_is_opt_in_and_in_order(self, ecr_client, make_cr):
+    def test_waiting_resources_take_over_one_at_a_time(self, ecr_client, make_cr):
         owner = make_cr("replication-owner", [replication_rule("owner-")])
         wait_for_condition(owner, "ACK.ResourceSynced")
-        forgotten = make_cr("replication-forgotten", [replication_rule("forgotten-")])
-        second, third = [
-            make_cr(f"replication-{n}", [replication_rule(f"{n}-")], TAKEOVER)
+        waiting = {
+            f"{n}-": make_cr(f"replication-{n}", [replication_rule(f"{n}-")])
             for n in ("second", "third")
-        ]
+        }
+        for ref in waiting.values():
+            wait_for_rejection(ref, owner.name)
+        assert active_prefixes(ecr_client) == ["owner-"]
 
-        def assert_owner(ref, prefix, rejected):
-            wait_for_condition(ref, "ACK.ResourceSynced")
-            for other in rejected:
-                wait_for_condition(other, "ACK.ResourceSynced", "False")
-            assert active_prefixes(ecr_client) == [prefix]
-
-        assert_owner(owner, "owner-", [forgotten, second, third])
+        # Either one may be the first to notice that the owner is gone.
         delete_cr(owner)
-        assert_owner(second, "second-", [forgotten, third])
-        delete_cr(second)
-        assert_owner(third, "third-", [forgotten])
+        deadline = time.time() + 90
+        while not (prefixes := active_prefixes(ecr_client)):
+            assert time.time() < deadline, "Nobody took over the registry"
+            time.sleep(3)
+        winner = waiting.pop(prefixes[0])
+        wait_for_condition(winner, "ACK.ResourceSynced")
+        [(prefix, last)] = waiting.items()
+        wait_for_rejection(last, winner.name)
+        assert active_prefixes(ecr_client) == prefixes
 
-        # Nobody else asked for the registry, so replication is off now, for
-        # longer than it takes the remaining resource to check again.
-        delete_cr(third)
-        time.sleep(40)
+        delete_cr(winner)
+        wait_for_prefixes(ecr_client, [prefix])
+        wait_for_condition(last, "ACK.ResourceSynced")
+        delete_cr(last)
         assert active_prefixes(ecr_client) == []
-        assert k8s.get_resource_condition(forgotten, "ACK.ResourceSynced")["status"] == "False"
 
-        k8s.patch_custom_resource(forgotten, {"metadata": {"annotations": TAKEOVER}})
-        assert_owner(forgotten, "forgotten-", [])
+    def test_adopt_or_create_replaces_existing_rules(self, ecr_client, make_cr):
+        put_rule(ecr_client, "existing-")
+        ref = make_cr("replication-new", [replication_rule("new-")])
+        wait_for_rejection(ref, "did not apply")
+        assert active_prefixes(ecr_client) == ["existing-"]
+
+        k8s.patch_custom_resource(ref, {"metadata": {"annotations": TAKEOVER}})
+        wait_for_prefixes(ecr_client, ["new-"])
+        wait_for_ownership(ref)
+
+    def test_left_behind_rules_need_the_adoption_annotation(self, ecr_client, make_cr, broken_cr):
+        owner = make_cr("replication-owner", [replication_rule("owner-")], RETAIN)
+        wait_for_condition(owner, "ACK.ResourceSynced")
+        k8s.patch_custom_resource(broken_cr, {"spec": {"rules": [replication_rule("repaired-")]}})
+        wait_for_rejection(broken_cr, owner.name)
+
+        delete_cr(owner)
+        wait_for_rejection(broken_cr, "did not apply")
+        assert active_prefixes(ecr_client) == ["owner-"]
+
+        k8s.patch_custom_resource(broken_cr, {"metadata": {"annotations": TAKEOVER}})
+        wait_for_prefixes(ecr_client, ["repaired-"])
+        wait_for_ownership(broken_cr)
+
+    def test_recreated_resource_gets_its_registry_back(self, ecr_client, make_cr):
+        ref = make_cr("replication-moved", [replication_rule("moved-")], RETAIN)
+        wait_for_condition(ref, "ACK.ResourceSynced")
+        exported = k8s.get_resource(ref)
+        delete_cr(ref)
+        assert active_prefixes(ecr_client) == ["moved-"]
+
+        recreate_from_export(ref, exported)
+        wait_for_ownership(ref)
+        k8s.patch_custom_resource(ref, {
+            "metadata": {"annotations": {"services.k8s.aws/deletion-policy": "delete"}},
+        })
+        delete_cr(ref)
+        assert active_prefixes(ecr_client) == []
+
+    def test_recreated_adopted_resource_writes_its_rules_again(self, ecr_client, make_cr):
+        rule = put_rule(ecr_client, "adopted-")
+        ref = make_cr("replication-adopted", [], adoption_annotations(get_account_id()))
+        wait_for_condition(ref, "ACK.ResourceSynced")
+        exported = k8s.get_resource(ref)
+        delete_cr(ref)
+        assert active_prefixes(ecr_client) == []
+
+        # AWS refuses to replicate a registry to itself, and a resource whose
+        # rules were not written must not become the owner.
+        refused = replication_rule("adopted-")
+        refused["destinations"][0]["region"] = get_region()
+        exported["spec"]["rules"] = [refused]
+        recreate_from_export(ref, exported)
+        wait_for_condition(ref, "ACK.Recoverable")
+        assert "registryID" not in k8s.get_resource(ref)["status"]
+
+        k8s.patch_custom_resource(ref, {"spec": {"rules": [rule]}})
+        wait_for_prefixes(ecr_client, ["adopted-"])
+        wait_for_ownership(ref)
+
+    def test_read_only_resources_do_not_own_the_registry(self, ecr_client, make_cr, broken_cr):
+        owner = make_cr("replication-owner", [replication_rule("owner-")])
+        wait_for_condition(owner, "ACK.ResourceSynced")
+        k8s.patch_custom_resource(broken_cr, {
+            "metadata": {"annotations": READ_ONLY},
+            "spec": {"rules": [replication_rule("repaired-")]},
+        })
+        observer = make_cr(
+            "replication-observer", [], {**adoption_annotations(get_account_id()), **READ_ONLY},
+        )
+        for ref in (broken_cr, observer):
+            wait_for_condition(ref, "ACK.ResourceSynced")
+            assert "registryID" not in k8s.get_resource(ref)["status"]
+
+        k8s.patch_custom_resource(owner, {"spec": {"rules": [replication_rule("edited-")]}})
+        wait_for_prefixes(ecr_client, ["edited-"])
+        delete_cr(broken_cr)
+        assert active_prefixes(ecr_client) == ["edited-"]
+        delete_cr(owner)
+        assert active_prefixes(ecr_client) == []
 
     def test_rename_without_interruption(self, ecr_client, make_cr):
-        old = make_cr(
-            "replication-old", [replication_rule("same-")],
-            {"services.k8s.aws/deletion-policy": "retain"},
-        )
+        old = make_cr("replication-old", [replication_rule("same-")], RETAIN)
         wait_for_condition(old, "ACK.ResourceSynced")
         new = make_cr("replication-new", [replication_rule("same-")], TAKEOVER)
         wait_for_condition(new, "ACK.ResourceSynced", "False")
@@ -542,33 +670,20 @@ class TestReplicationConfiguration:
         delete_cr(new)
         assert active_prefixes(ecr_client) == []
 
-    def test_resource_that_never_applied_leaves_others_alone(self, ecr_client, make_cr):
-        invalid_rule = replication_rule("broken-")
-        del invalid_rule["destinations"][0]["registryID"]
-        broken = make_cr("replication-broken", [invalid_rule])
-        wait_for_condition(broken, "ACK.Recoverable")
-
+    def test_resource_that_never_applied_leaves_others_alone(self, ecr_client, make_cr, broken_cr):
         valid = make_cr("replication-valid", [replication_rule("valid-")])
         wait_for_condition(valid, "ACK.ResourceSynced")
 
         # Repairing the resource must not let it take the registry over either.
-        k8s.patch_custom_resource(broken, {"spec": {"rules": [replication_rule("broken-")]}})
-        wait_for_condition(broken, "ACK.ResourceSynced", "False")
+        k8s.patch_custom_resource(broken_cr, {"spec": {"rules": [replication_rule("repaired-")]}})
+        wait_for_condition(broken_cr, "ACK.ResourceSynced", "False")
         assert active_prefixes(ecr_client) == ["valid-"]
 
-        delete_cr(broken)
+        delete_cr(broken_cr)
         assert active_prefixes(ecr_client) == ["valid-"]
 
     def test_adopted_resource_restores_emptied_rules(self, ecr_client, make_cr):
-        rule = replication_rule("existing-")
-        ecr_client.put_replication_configuration(replicationConfiguration={"rules": [{
-            "destinations": [{
-                "region": rule["destinations"][0]["region"],
-                "registryId": get_account_id(),
-            }],
-            "repositoryFilters": rule["repositoryFilters"],
-        }]})
-
+        rule = put_rule(ecr_client, "existing-")
         adopted = make_cr("replication-adopted", [], adoption_annotations(get_account_id()))
         wait_for_condition(adopted, "ACK.ResourceSynced")
         cr = k8s.get_resource(adopted)
@@ -582,8 +697,9 @@ class TestReplicationConfiguration:
         delete_cr(adopted)
         assert active_prefixes(ecr_client) == []
 
-    def test_adopting_another_accounts_registry_is_rejected(self, make_cr):
-        ref = make_cr("replication-foreign", [], adoption_annotations("000000000000"))
+    @pytest.mark.parametrize("extra", [{}, READ_ONLY], ids=["managed", "read-only"])
+    def test_adopting_another_accounts_registry_is_rejected(self, make_cr, extra):
+        ref = make_cr("replication-foreign", [], {**adoption_annotations("000000000000"), **extra})
         wait_for_condition(ref, "ACK.Terminal")
 
     def test_rules_are_required(self, make_cr):

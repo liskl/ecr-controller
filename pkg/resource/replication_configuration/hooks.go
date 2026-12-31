@@ -27,7 +27,6 @@ import (
 	ackrequeue "github.com/aws-controllers-k8s/runtime/pkg/requeue"
 	ackrt "github.com/aws-controllers-k8s/runtime/pkg/runtime"
 	ackrtlog "github.com/aws-controllers-k8s/runtime/pkg/runtime/log"
-	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/ecr"
 	svcsdktypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	corev1 "k8s.io/api/core/v1"
@@ -38,12 +37,8 @@ import (
 	svcapitypes "github.com/aws-controllers-k8s/ecr-controller/apis/v1alpha1"
 )
 
-// registryInUseReason marks the advisory condition of a resource that was turned
-// away because another one has the registry.
-var registryInUseReason = "RegistryInUse"
-
 // registryInUseRetry is how often a resource that was turned away checks again.
-// Nothing else wakes it up when the owner is deleted or it gets an annotation.
+// Nothing else wakes it up when the registry becomes free or it gets an annotation.
 const registryInUseRetry = 30 * time.Second
 
 // newReader returns a client for listing ReplicationConfigurations. The ACK
@@ -60,198 +55,184 @@ var newReader = sync.OnceValues(func() (client.Reader, error) {
 	return client.New(cfg, client.Options{Scheme: scheme})
 })
 
-// hasApplied reports whether r's rules have reached the registry, by creating
-// or adopting them. The finalizer alone does not show this: the runtime keeps it
-// when a create fails before it gets to AWS.
-func hasApplied(r *resource) bool {
-	return (&resourceDescriptor{}).IsManaged(r) && r.ko.Status.RegistryID != nil
+func isManaged(r *resource) bool {
+	return (&resourceDescriptor{}).IsManaged(r)
 }
 
-// tracksRegistry reports whether r's status should name the registry. A resource
-// that is about to be rejected must not, because Status.RegistryID marks a
-// managed resource as the registry's owner.
-func (rm *resourceManager) tracksRegistry(r *resource) bool {
-	adopting := rm.cfg.FeatureGates.IsEnabled(featuregate.ResourceAdoption) &&
-		ackrt.NeedAdoption(r) && !(&resourceDescriptor{}).IsManaged(r)
-	return hasApplied(r) || adopting || rm.isReadOnly(r)
+// hasApplied reports whether r's rules have reached the registry, by writing or
+// adopting them. That makes r the registry's owner. The finalizer alone does not
+// show this: the runtime keeps it when a create fails before it gets to AWS, and
+// exported YAML has it but not the status.
+func hasApplied(r *resource) bool {
+	return isManaged(r) && r.ko.Status.RegistryID != nil
+}
+
+func hasSameRules(a, b *resource) bool {
+	return !newResourceDelta(a, b).DifferentAt("Spec")
 }
 
 func (rm *resourceManager) isReadOnly(r *resource) bool {
 	return rm.cfg.FeatureGates.IsEnabled(featuregate.ReadOnlyResources) && ackrt.IsReadOnly(r)
 }
 
-// checkRegistry decides whether r may go on with the registry that AWS returned.
-// It returns NotFound if there is nothing for r to update or delete, a requeue
-// if r is turned away because of another resource, and a terminal error if only a
-// change to r can help.
+// adoptionPolicy returns the policy that r asks for, or "" if adoption is off.
+func (rm *resourceManager) adoptionPolicy(r *resource) ackrt.AdoptionPolicy {
+	if !rm.cfg.FeatureGates.IsEnabled(featuregate.ResourceAdoption) {
+		return ""
+	}
+	policy, _ := ackrt.GetAdoptionPolicy(r)
+	return policy
+}
+
+// needsAdoption mirrors the runtime's check for whether to adopt.
+func (rm *resourceManager) needsAdoption(r *resource) bool {
+	return rm.adoptionPolicy(r) != "" && !ackrt.IsAdopted(r) && !isManaged(r)
+}
+
+// tracksRegistry reports whether r's status should name the registry before
+// anything is written to it. Together with the finalizer, that makes r the owner.
+func (rm *resourceManager) tracksRegistry(r *resource, observed *resource) bool {
+	switch {
+	case hasApplied(r):
+		return true
+	case rm.isReadOnly(r):
+		// This is just for information, so not if r has the finalizer or may get it.
+		return !isManaged(r) && !rm.needsAdoption(r)
+	case isManaged(r):
+		// AWS may still refuse the rules. If it takes them, the update records it.
+		return hasSameRules(r, observed)
+	}
+	return rm.needsAdoption(r)
+}
+
+// checkRegistry decides whether r may go on with the registry, given what AWS
+// returned for it. NotFound makes the runtime create r, unless r's policy is just
+// to adopt, or finish deleting it. If r may not have the registry, the status of
+// the returned copy says why.
 func (rm *resourceManager) checkRegistry(
 	ctx context.Context,
 	r *resource,
-	resp *svcsdk.DescribeRegistryOutput,
+	observed *resource,
+	registryID string,
 ) (*resource, error) {
-	if rm.isReadOnly(r) {
-		return nil, nil
-	}
 	others, err := rm.listReplicationConfigurations(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing ReplicationConfigurations: %w", err)
 	}
-	registryID := aws.ToString(resp.RegistryId)
-	blocker := findBlocker(r, others, registryID, string(rm.awsRegion))
-	err = evaluateRegistry(r, blocker, staysRejected(r, others), registryID, len(resp.ReplicationConfiguration.Rules) > 0)
+	owner := findOwner(r, others, registryID, string(rm.awsRegion))
+	err = rm.evaluateRegistry(r, observed, owner, registryID)
 	if err == nil || err == ackerr.NotFound {
 		return nil, err
 	}
+	return reject(r, err), err
+}
+
+func reject(r *resource, reason error) *resource {
 	rejected := &resource{r.ko.DeepCopy()}
 	rejected.ko.Status.RegistryID = nil
 	var wait *ackrequeue.RequeueNeededAfter
-	if errors.As(err, &wait) {
-		message := err.Error()
-		ackcondition.SetSynced(rejected, corev1.ConditionFalse, &message, &registryInUseReason)
-		ackcondition.SetAdvisory(rejected, corev1.ConditionTrue, &message, &registryInUseReason)
+	if errors.As(reason, &wait) { // The runtime does this for terminal errors.
+		message := reason.Error()
+		ackcondition.SetSynced(rejected, corev1.ConditionFalse, &message, nil)
 	}
-	return rejected, err
+	return rejected
+}
+
+func waitf(format string, args ...any) error {
+	return ackrequeue.NeededAfter(fmt.Errorf(format, args...), registryInUseRetry)
 }
 
 // evaluateRegistry holds the rules behind checkRegistry. ECR has one replication
 // configuration per account and region, which always exists and is merely empty
 // when unused, so "exists" alone says nothing about who it belongs to.
-func evaluateRegistry(
+//
+// Unless r is read-only or being deleted, it waits while another resource owns
+// the registry. Otherwise:
+//
+//	                          no rules in the registry   rules in the registry
+//	r owns it                 write r's rules            write r's rules
+//	r is new                  write r's rules            adopt them if r asks to, else wait
+//	r has just the finalizer  write r's rules            write r's rules if they are the same
+//	                                                     or r may replace them, else wait
+func (rm *resourceManager) evaluateRegistry(
 	r *resource,
-	blocker *svcapitypes.ReplicationConfiguration,
-	staysRejected bool,
+	observed *resource,
+	owner *svcapitypes.ReplicationConfiguration,
 	registryID string,
-	hasRules bool,
 ) error {
-	applied := hasApplied(r)
-	if r.IsBeingDeleted() {
-		if applied && blocker == nil && hasRules {
+	wanted := r.ko.Status.RegistryID
+	hasRules := len(observed.ko.Spec.Rules) > 0
+	mayReplace := isManaged(r) &&
+		(hasSameRules(r, observed) || rm.adoptionPolicy(r) == ackrt.AdoptionPolicy_AdoptOrCreate)
+
+	switch {
+	case rm.needsAdoption(r) && wanted != nil && *wanted != registryID:
+		return ackerr.NewTerminalError(fmt.Errorf(
+			"cannot adopt registry %s: the controller's credentials are for registry %s",
+			*wanted, registryID,
+		))
+	case rm.isReadOnly(r):
+		return nil
+	case r.IsBeingDeleted():
+		if hasApplied(r) && owner == nil && hasRules {
 			return nil
 		}
 		return ackerr.NotFound
+	case owner != nil:
+		return waitf(
+			"registry %s is already managed by ReplicationConfiguration %s/%s; only one is allowed per registry and region",
+			registryID, owner.Namespace, owner.Name,
+		)
+	case hasApplied(r):
+		return nil
+	case ackrt.IsAdopted(r) && !isManaged(r):
+		// Such as from exported YAML. The runtime refuses to adopt or create it.
+		return waitf(
+			"this resource has the annotation %s, but not the finalizer that goes with it; "+
+				"to let it manage registry %s, remove the annotation",
+			ackv1alpha1.AnnotationAdopted, registryID,
+		)
+	case hasRules && rm.needsAdoption(r):
+		return nil
+	case hasRules && !mayReplace:
+		return waitf(
+			"registry %s has replication rules that this resource did not apply; to replace them with its own, "+
+				"set the annotation %s: %s (requires the feature gate %s)",
+			registryID, ackv1alpha1.AnnotationAdoptionPolicy, ackrt.AdoptionPolicy_AdoptOrCreate, featuregate.ResourceAdoption,
+		)
+	case ackrt.IsAdopted(r):
+		// The runtime updates what was adopted, but never creates it.
+		return nil
 	}
-	managed := (&resourceDescriptor{}).IsManaged(r)
-	if want := r.ko.Status.RegistryID; !managed && want != nil && *want != registryID {
-		return ackerr.NewTerminalError(fmt.Errorf(
-			"cannot adopt registry %s: the controller's credentials are for registry %s",
-			*want, registryID,
-		))
-	}
-	if blocker != nil {
-		claim := "is already managed by"
-		if !hasApplied(&resource{blocker}) {
-			claim = "goes first to"
-		}
-		return ackrequeue.NeededAfter(fmt.Errorf(
-			"registry %s %s ReplicationConfiguration %s/%s; only one is allowed per registry and region",
-			registryID, claim, blocker.Namespace, blocker.Name,
-		), registryInUseRetry)
-	}
-	if staysRejected {
-		return ackrequeue.NeededAfter(fmt.Errorf(
-			"registry %s was managed by another ReplicationConfiguration when this one was created; "+
-				"to let this one take over, set the annotation %s: %s",
-			registryID, ackv1alpha1.AnnotationAdoptionPolicy, ackrt.AdoptionPolicy_AdoptOrCreate,
-		), registryInUseRetry)
-	}
-	if managed && !applied && hasRules {
-		return ackerr.NewTerminalError(fmt.Errorf(
-			"registry %s has replication rules that this resource did not apply; "+
-				"to manage them, delete this resource and create it again with the services.k8s.aws/adoption-policy annotation",
-			registryID,
-		))
-	}
-	if !applied && !hasRules {
-		return ackerr.NotFound
-	}
-	return nil
+	return ackerr.NotFound
 }
 
-// findBlocker returns the resource among others that r has to give way to, or nil
-// if the registry is free for r. That is the resource that owns the registry or,
-// once there is no owner, the oldest one waiting to take over.
-func findBlocker(
+// findOwner returns the resource among others that owns the registry, if any. If
+// two got it at the same moment, the first to notice the other gives way.
+func findOwner(
 	r *resource,
 	others []svcapitypes.ReplicationConfiguration,
 	registryID string,
 	region string,
 ) *svcapitypes.ReplicationConfiguration {
-	var first *svcapitypes.ReplicationConfiguration
 	for i := range others {
 		other := &others[i]
-		if other.UID == r.ko.UID || !isForRegistry(other, registryID, region) {
+		if other.UID == r.ko.UID || !ownsRegistry(other, registryID, region) {
 			continue
 		}
-		if hasApplied(&resource{other}) {
-			switch {
-			case r.IsBeingDeleted():
-				// Two owners deleted together must not each leave the rules to the other.
-				if other.DeletionTimestamp.IsZero() {
-					return other
-				}
-			case !hasApplied(r) || isOlder(other, r.ko):
-				return other
-			}
+		// Two owners deleted together must not each leave the rules to the other.
+		if r.IsBeingDeleted() && !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if wasTurnedAway(other) && takesOver(other) && other.DeletionTimestamp.IsZero() &&
-			isOlder(other, r.ko) && (first == nil || isOlder(other, first)) {
-			first = other
-		}
+		return other
 	}
-	if hasApplied(r) || r.IsBeingDeleted() {
-		return nil
-	}
-	return first
+	return nil
 }
 
-// isForRegistry goes by the account and region that ko is reconciled in, because
-// only a resource that applied its rules has a Status.RegistryID.
-func isForRegistry(ko *svcapitypes.ReplicationConfiguration, registryID, region string) bool {
+func ownsRegistry(ko *svcapitypes.ReplicationConfiguration, registryID, region string) bool {
 	meta := ko.Status.ACKResourceMetadata
-	return meta != nil &&
-		meta.OwnerAccountID != nil && string(*meta.OwnerAccountID) == registryID &&
-		meta.Region != nil && string(*meta.Region) == region
-}
-
-// staysRejected reports whether r must stay out of a registry that has become
-// free. Deleting the owner is how replication is turned off, so it must not
-// activate the rules of a forgotten duplicate. Setting the adopt-or-create policy
-// or editing the spec shows that r is meant to be used.
-//
-// This looks at r as stored, since the runtime clears the conditions of the copy
-// that it reconciles.
-func staysRejected(r *resource, stored []svcapitypes.ReplicationConfiguration) bool {
-	if hasApplied(r) || takesOver(r.ko) {
-		return false
-	}
-	for i := range stored {
-		if stored[i].UID == r.ko.UID {
-			return wasTurnedAway(&stored[i])
-		}
-	}
-	return false
-}
-
-// takesOver reports whether ko asks to get the registry once its owner is gone.
-func takesOver(ko *svcapitypes.ReplicationConfiguration) bool {
-	policy, _ := ackrt.GetAdoptionPolicy(&resource{ko})
-	return policy == ackrt.AdoptionPolicy_AdoptOrCreate
-}
-
-// wasTurnedAway reports whether another resource had the registry when ko, with
-// its current spec, was last reconciled. One that fails for any other reason
-// loses its place in line, so that it cannot hold up the ones behind it.
-func wasTurnedAway(ko *svcapitypes.ReplicationConfiguration) bool {
-	c := ackcondition.AdvisoryWithReason(&resource{ko}, registryInUseReason)
-	return c != nil && c.Status == corev1.ConditionTrue && c.ObservedGeneration == ko.Generation
-}
-
-func isOlder(a, b *svcapitypes.ReplicationConfiguration) bool {
-	if a.CreationTimestamp.Equal(&b.CreationTimestamp) {
-		return a.UID < b.UID
-	}
-	return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	return hasApplied(&resource{ko}) && *ko.Status.RegistryID == registryID &&
+		meta != nil && meta.Region != nil && string(*meta.Region) == region
 }
 
 // listReplicationConfigurations reads from the API server and not from a cache,

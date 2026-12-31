@@ -133,11 +133,11 @@ func (rm *resourceManager) sdkFind(
 	}
 
 	rm.setStatusDefaults(ko)
-	if rejected, err := rm.checkRegistry(ctx, r, resp); err != nil {
+	if rejected, err := rm.checkRegistry(ctx, r, &resource{ko}, aws.ToString(resp.RegistryId)); err != nil {
 		return rejected, err
 	}
 	ko.Status.RegistryID = nil
-	if rm.tracksRegistry(r) {
+	if rm.tracksRegistry(r, &resource{ko}) {
 		ko.Status.RegistryID = resp.RegistryId
 	}
 
@@ -294,6 +294,8 @@ func (rm *resourceManager) sdkUpdate(
 	ko := desired.ko.DeepCopy()
 
 	rm.setStatusDefaults(ko)
+	ko.Status.RegistryID = aws.String(string(rm.awsAccountID))
+
 	return &resource{ko}, nil
 }
 
